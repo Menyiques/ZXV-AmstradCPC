@@ -24,7 +24,7 @@ mkdir -p out
       -e 's/\bz80_\(init\|reset\|step\|int\|nmi\)\b/z80f_\1/g' z80.c
 } > out/z80_fast.c
 riscv64-unknown-elf-gcc -O2 -march=$MARCH -mabi=ilp32 -ffreestanding -fno-builtin -Wall \
-  -nostdlib -nostartfiles -I$SDK/include -I. -T $SDK/zxv.ld -Wl,--gc-sections \
+  -nostdlib -nostartfiles -I$SDK/include -I. -T $SDK/zxv.ld -Wl,--gc-sections $CFLAGS \
   $SDK/crt0.S cpc.c out/z80_fast.c -lgcc -o out/cpc.elf
 riscv64-unknown-elf-objcopy -O binary -j .text -j .rodata -j .data -j .tdata out/cpc.elf out/cpc.bin
 riscv64-unknown-elf-size out/cpc.elf

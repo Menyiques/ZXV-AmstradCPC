@@ -22,17 +22,25 @@
  * - AY-3-8912 por el AY de ZX-V con la hora de cada escritura; el del CPC va
  *   a 1 MHz y el de ZX-V a 1,7734 MHz, así que los periodos se multiplican.
  * - 6128: 128 KB (los bancos 4-7 por el puerto 0x7Fxx) y el FDC uPD765 con
- *   discos .dsk (normales y extendidos), que se pueden escribir.
+ *   discos .dsk (normales y extendidos): leer, escribir (también la marca de
+ *   borrado), formatear (la pista crece, se añade o el fichero se rehace;
+ *   un disco normal pasa a extendido si hace falta), sectores repetidos y
+ *   débiles (varias copias, una distinta en cada lectura).
  * - Cinta: .cdt (que son TZX) pulso a pulso por el bit 7 del puerto B, con el
  *   motor del CPC; los bloques que lee CAS READ de la ROM se cargan al
- *   instante. Mientras la cinta anda, la emulación va todo lo deprisa que
- *   puede, sin sonido.
- * - Snapshots .sna (versiones 1, 2 y 3, de 64 y 128 KB).
- * - Pantalla: el modo 1 de ZX-V (512 x 384, 4 bits por punto). Las 200
- *   líneas del CPC se dibujan una vez cada una y la tabla por línea de ZX-V
- *   las estira a 384; de ancho, 80 bytes del CPC son 512 puntos (1,6 veces
- *   el modo 1, 3,2 el modo 0 y 0,8 el modo 2, con un color mezcla donde dos
- *   puntos caen en uno). Las 4 paletas de ZX-V se reparten entre las líneas.
+ *   instante, en el 464 y en el 6128. La cinta empieza a andar cuando el
+ *   programa lee el puerto B como un cargador (es el PLAY). Mientras anda,
+ *   la emulación va todo lo deprisa que puede, sin sonido, y el bucle de
+ *   flancos de la ROM se salta de golpe.
+ * - Snapshots .sna: se leen las versiones 1, 2 y 3 (comprimida o no) y se
+ *   guarda la 3 (con el estado del CRTC y del Gate Array).
+ * - Pantalla: el modo 1 de ZX-V (512 x 384, 4 bits por punto). Cada línea
+ *   del CPC se dibuja al acabar, con la paleta y el modo del principio y los
+ *   cambios de color a media línea (trozos con sus colores). Dos ventanas:
+ *   la normal (40 caracteres x 200 líneas) y la de overscan (48 x 272), que
+ *   se elige sola cuando el CRTC enseña algo fuera de la normal. La tabla
+ *   por línea de ZX-V estira las filas a 384; las 4 paletas de ZX-V se
+ *   reparten entre las líneas.
  * - Teclas: F1 el selector de ficheros, F5 reiniciar, F10 volver al BASIC de
  *   ZX-V; en el selector, F2 cambia de modelo.
  */
@@ -56,23 +64,25 @@ void *memcpy(void *d, const void *s, uint32_t n) { uint8_t *p = d; const uint8_t
 /* Dónde va cada cosa                                                   */
 /*                                                                      */
 /* En el modo 1 de ZX-V cada página de la VRAM son 384 líneas de 256    */
-/* bytes, pero aquí solo se ven las 200 primeras (la tabla por línea    */
+/* bytes, pero aquí solo se dibujan las 272 primeras (la tabla por línea */
 /* dice qué línea de la página sale en cada línea de la pantalla). Lo de */
-/* detrás (46 KB por página) es memoria del programa: los 64 KB de RAM  */
-/* que ve el vídeo del CPC y las listas del selector y de la cinta.     */
+/* detrás (28 KB por página) es memoria del programa: dos bancos de la  */
+/* RAM del CPC, la lista de bloques de la cinta y algunas tablas. La    */
+/* lista del selector va en la página que no se ve mientras está.       */
 
-#define ROWS       200
-#define TAIL       (ROWS * 256)                  /* 0xC800 */
+#define ROWS       272
+#define TAIL       (ROWS * 256)                  /* 0x11000 */
+#define T0         (ZXV_VRAM0_BASE + TAIL)
+#define T1         (ZXV_VRAM1_BASE + TAIL)
 #define VRAM(p)    ((p) ? ZXV_VRAM1_BASE : ZXV_VRAM0_BASE)
-#define MAXF       200                           /* ficheros en el selector */
+#define MAXF       400                           /* ficheros en el selector */
 #define MAXBLK     2048                          /* bloques de una cinta */
 
+static uint8_t ram_lo[2][16384];                 /* bancos 2 y 3 */
 static uint8_t *const ram_base[4] = {             /* bancos 0-3 */
-    (uint8_t *)(uintptr_t)(ZXV_VRAM0_BASE + TAIL), (uint8_t *)(uintptr_t)(ZXV_VRAM0_BASE + TAIL + 0x4000),
-    (uint8_t *)(uintptr_t)(ZXV_VRAM1_BASE + TAIL), (uint8_t *)(uintptr_t)(ZXV_VRAM1_BASE + TAIL + 0x4000),
+    (uint8_t *)(uintptr_t)T0, (uint8_t *)(uintptr_t)T1, ram_lo[0], ram_lo[1],
 };
-static char (*const names)[64] = (char (*)[64])(uintptr_t)(ZXV_VRAM0_BASE + TAIL + 0x8000);
-static uint32_t *const blk_off = (uint32_t *)(uintptr_t)(ZXV_VRAM1_BASE + TAIL + 0x8000);
+static uint32_t *const blk_off = (uint32_t *)(uintptr_t)(T0 + 0x4000);       /* 8 KB */
 
 static uint8_t ram_ext[4][16384];                /* bancos 4-7 (6128) */
 static uint8_t rom_os[16384], rom_basic[16384], rom_dos[16384];
@@ -93,7 +103,6 @@ static uint8_t ga_pen, ga_col[17];   /* las plumas (16 = el borde), colores del 
 static uint8_t ga_rmr, ga_mode;      /* modo y ROM */
 static uint8_t ram_cfg, rom_sel;
 static int r52, irq, vs_wait;        /* la interrupción del Gate Array */
-static uint32_t pal_ver = 1;         /* cambia con cada color */
 static uint32_t frames;
 
 /* La RAM según el puerto 0x7Fxx (6128): lo que se ve en cada 16 KB */
@@ -351,6 +360,8 @@ static uint8_t tbuf[512];
 static int tb_pos, tb_len;
 static uint32_t tb_start, tb_next;
 static int tape_play, tape_eot, motor;
+static int tape_armed, arm_cnt;                 /* PLAY pulsado: un cargador lee la cinta */
+static uint32_t arm_t;
 static uint32_t tape_base, seg_end, seg_rem, seg_frac;
 static int gl;                                   /* el nivel de la cinta */
 
@@ -413,7 +424,8 @@ static struct {
     uint8_t sym_f;
 } g;
 static uint8_t gp_f[256], gd_f[256];
-static uint16_t gp_p[256][GDB_NP], gd_p[256][GDB_NP];
+static uint16_t (*const gp_p)[GDB_NP] = (uint16_t (*)[GDB_NP])(uintptr_t)(T1 + 0x4C00);   /* 4 KB */
+static uint16_t (*const gd_p)[GDB_NP] = (uint16_t (*)[GDB_NP])(uintptr_t)(T1 + 0x5C00);   /* 4 KB */
 static int loop_start, loop_n, call_ret = -1, call_n, call_i;
 static uint32_t call_off;
 
@@ -658,8 +670,15 @@ static void tape_advance(uint32_t now)
 }
 
 /* El bit 7 del puerto B */
+static void tape_go(void);
 static int tape_in(void)
 {
+    if (!tape_armed && motor) {                  /* ¿lecturas seguidas, como un cargador? */
+        uint32_t now = tape_now();
+        arm_cnt = now - arm_t < 1000u ? arm_cnt + 1 : 0;
+        arm_t = now;
+        if (arm_cnt >= 32) { tape_armed = 1; tape_go(); }
+    }
     if (!tape_play) return gl;
     tape_advance(tape_now());
     return gl;
@@ -668,7 +687,7 @@ static int tape_in(void)
 /* El motor (bit 4 del puerto C): la cinta anda o se para donde esté */
 static void tape_go(void)
 {
-    if (tape_play || tape_eot || tape_f < 0) return;
+    if (tape_play || tape_eot || tape_f < 0 || !tape_armed) return;
     if (g.st == G_START && cur_blk >= nblk) return;
     tape_play = 1; seg_end = tape_now() + seg_rem;
 }
@@ -689,6 +708,7 @@ static void tape_motor(int on)
 static void tape_rewind(void)
 {
     cur_blk = 0; g.st = G_START; gl = 0; tape_eot = 0; tape_play = 0; seg_rem = 0; seg_frac = 0;
+    tape_armed = 0; arm_cnt = 0;
     loop_n = 0; call_ret = -1;
 }
 
@@ -779,7 +799,7 @@ static int cas_trap(void)
     z.PC = (uint16_t)(rd(z.SP) | rd((uint16_t)(z.SP + 1)) << 8);      /* RET */
     z.SP = (uint16_t)(z.SP + 2);
     cur_blk = b + 1; g.st = G_START; gl = 0; seg_rem = 0; seg_frac = 0;
-    tape_play = 0;
+    tape_play = 0; tape_armed = 1;
     if (motor) tape_go();
     return 1;
 }
@@ -793,12 +813,22 @@ static int cas_trap(void)
 /* tiempos: el FDC siempre está listo para el byte siguiente. Como el   */
 /* CPC no conecta la señal TC, una lectura acaba siempre con "fin de    */
 /* cilindro" (ST0 = 0x40, ST1 = 0x80), que AMSDOS da por buena.         */
+/*                                                                      */
+/* Lo de las protecciones: los sectores de la pista se buscan desde     */
+/* donde va la cabeza (si hay dos con el mismo número, sale uno y luego */
+/* el otro), los tamaños y las marcas de error o de borrado salen del   */
+/* .dsk, y los sectores débiles (en un .dsk extendido, varias copias de */
+/* los datos seguidas) dan una copia distinta cada vez. Formatear una   */
+/* pista la escribe en el fichero; si no cabe donde estaba, el .dsk se  */
+/* pasa a extendido y, si hace falta, se reescribe entero.              */
 
 static int dsk_f = -1, dsk_ext, dsk_tracks, dsk_sides, dsk_wp;
-static uint32_t dsk_toff[2 * 84];
+static uint32_t dsk_toff[2 * 84], dsk_tsz[2 * 84];  /* dónde está cada pista y cuánto ocupa */
+static uint32_t dsk_end;                         /* el final de lo que ocupan las pistas */
+static char dsk_path[128];
 static uint8_t trk[256];                         /* la cabecera de la pista */
 static int trk_key = -1, trk_nsec;
-static uint32_t sec_off[29], sec_len[29];
+static uint32_t sec_off[29], sec_len[29], trk_off;
 
 static int dsk_track(int c, int h)
 {
@@ -820,28 +850,30 @@ static int dsk_track(int c, int h)
         sec_off[i] = p; sec_len[i] = len;
         p += len;
     }
+    trk_off = off;
     trk_nsec = n;
     return n;
 }
 
+static void fbuf_flush(void);
+static void fbuf_drop(void);
+
 static void dsk_eject(void)
 {
-    if (dsk_f >= 0) zxv_file_close(dsk_f);
+    if (dsk_f >= 0) { fbuf_flush(); zxv_file_close(dsk_f); }
     dsk_f = -1; trk_key = -1;
+    fbuf_drop();
 }
 
-static const char *dsk_insert(const char *name)
+/* Lee la cabecera del .dsk abierto: el tipo y dónde está cada pista */
+static const char *dsk_parse(void)
 {
     uint8_t h[256];
-    dsk_eject();
-    dsk_wp = 0;
-    dsk_f = zxv_file_open(name, ZXV_O_READ | ZXV_O_WRITE);
-    if (dsk_f < 0) { dsk_wp = 1; dsk_f = zxv_file_open(name, ZXV_O_READ); }
-    if (dsk_f < 0) return "No se puede abrir";
-    if (zxv_file_read(dsk_f, h, 256) != 256) { dsk_eject(); return "DSK: muy corto"; }
+    zxv_file_seek(dsk_f, 0, ZXV_SEEK_SET);
+    if (zxv_file_read(dsk_f, h, 256) != 256) return "DSK: muy corto";
     if (h[0] == 'E' && h[1] == 'X' && h[2] == 'T') dsk_ext = 1;
     else if (h[0] == 'M' && h[1] == 'V') dsk_ext = 0;
-    else { dsk_eject(); return "No es un DSK"; }
+    else return "No es un DSK";
     dsk_tracks = h[0x30]; dsk_sides = h[0x31];
     if (dsk_tracks > 84) dsk_tracks = 84;
     if (dsk_sides < 1) dsk_sides = 1;
@@ -850,9 +882,165 @@ static const char *dsk_insert(const char *name)
     for (int i = 0; i < dsk_tracks * dsk_sides; i++) {
         uint32_t sz = dsk_ext ? (uint32_t)h[0x34 + i] << 8 : (uint32_t)(h[0x32] | h[0x33] << 8);
         dsk_toff[i] = sz ? off : 0;
+        dsk_tsz[i] = sz;
         off += sz;
     }
+    dsk_end = off;
+    trk_key = -1;
     return 0;
+}
+
+static const char *dsk_insert(const char *name)
+{
+    dsk_eject();
+    dsk_wp = 0;
+    dsk_path[0] = 0;
+    if (zxv_dir_current(dsk_path, 96) < 0) dsk_path[0] = 0;
+    int l = 0;
+    while (dsk_path[l]) l++;
+    if (l && dsk_path[l - 1] != '/') dsk_path[l++] = '/';
+    for (const char *q = name; *q && l < 127; q++) dsk_path[l++] = *q;
+    dsk_path[l] = 0;
+    dsk_f = zxv_file_open(dsk_path, ZXV_O_READ | ZXV_O_WRITE);
+    if (dsk_f < 0) { dsk_wp = 1; dsk_f = zxv_file_open(dsk_path, ZXV_O_READ); }
+    if (dsk_f < 0) return "No se puede abrir";
+    const char *e = dsk_parse();
+    if (e) dsk_eject();
+    return e;
+}
+
+/* La cabecera de un .dsk extendido con estas pistas (tamaños sz[t * sides + s]) */
+static void ext_header(uint8_t *h, int ntr, int nsd, const uint32_t *sz)
+{
+    static const char sig[] = "EXTENDED CPC DSK File\r\nDisk-Info\r\nZXV-AmstradCPC";
+    memset(h, 0, 256);
+    for (int i = 0; i < 48; i++) h[i] = (uint8_t)sig[i];
+    h[0x30] = (uint8_t)ntr; h[0x31] = (uint8_t)nsd;
+    for (int i = 0; i < ntr * nsd; i++) h[0x34 + i] = (uint8_t)(sz[i] >> 8);
+}
+
+/* Un .dsk normal pasa a extendido sin moverse nada: la cabecera y el largo
+   de cada sector en las de las pistas */
+static int dsk_to_ext(void)
+{
+    uint8_t h[256];
+    for (int i = 0; i < dsk_tracks * dsk_sides; i++) {
+        if (!dsk_toff[i]) continue;
+        zxv_file_seek(dsk_f, (int32_t)dsk_toff[i], ZXV_SEEK_SET);
+        if (zxv_file_read(dsk_f, h, 256) != 256) return 0;
+        uint32_t len = 128u << (h[0x14] & 7);
+        for (int k = 0; k < h[0x15] && k < 29; k++) { h[0x18 + 8 * k + 6] = (uint8_t)len; h[0x18 + 8 * k + 7] = (uint8_t)(len >> 8); }
+        zxv_file_seek(dsk_f, (int32_t)dsk_toff[i], ZXV_SEEK_SET);
+        zxv_file_write(dsk_f, h, 256);
+    }
+    ext_header(h, dsk_tracks, dsk_sides, dsk_tsz);
+    zxv_file_seek(dsk_f, 0, ZXV_SEEK_SET);
+    zxv_file_write(dsk_f, h, 256);
+    dsk_ext = 1;
+    trk_key = -1;
+    return 1;
+}
+
+/* Que la pista (c, h) tenga sitio para sz bytes: donde está, al final del
+   fichero o reescribiéndolo entero. Devuelve dónde va, o 0 */
+static uint8_t cp_buf[512];
+static uint32_t dsk_room(int c, int h, uint32_t sz)
+{
+    fbuf_flush(); fbuf_drop();
+    if (!dsk_ext && !dsk_to_ext()) return 0;
+    int ntr = c >= dsk_tracks ? c + 1 : dsk_tracks, nsd = h >= dsk_sides ? h + 1 : dsk_sides;
+    if (ntr > 84) return 0;
+    if (nsd == dsk_sides) {
+        int k = c * nsd + h;
+        if (c < dsk_tracks && dsk_toff[k] && dsk_tsz[k] >= sz) return dsk_toff[k];
+        int last = 1;                            /* ¿es la última del fichero? */
+        for (int i = k + 1; i < dsk_tracks * dsk_sides; i++) if (dsk_tsz[i]) last = 0;
+        if (last) {
+            uint32_t off = c < dsk_tracks && dsk_toff[k] ? dsk_toff[k] : dsk_end;
+            uint32_t nsz[2 * 84];
+            for (int i = 0; i < ntr * nsd; i++) nsz[i] = i < dsk_tracks * dsk_sides ? dsk_tsz[i] : 0;
+            nsz[k] = sz;
+            uint8_t hd[256];
+            ext_header(hd, ntr, nsd, nsz);
+            zxv_file_seek(dsk_f, 0, ZXV_SEEK_SET);
+            zxv_file_write(dsk_f, hd, 256);
+            dsk_parse();
+            (void)off;
+            return dsk_toff[k];
+        }
+    }
+    /* Reescribirlo entero en otro fichero, con la pista nueva vacía */
+    uint32_t nsz[2 * 84];
+    for (int t = 0; t < ntr; t++)
+        for (int sd = 0; sd < nsd; sd++)
+            nsz[t * nsd + sd] = t < dsk_tracks && sd < dsk_sides ? dsk_tsz[t * dsk_sides + sd] : 0;
+    nsz[c * nsd + h] = sz;
+    char tmp[136];
+    int l = 0, sl = 0;
+    while (dsk_path[l]) { if (dsk_path[l] == '/') sl = l + 1; tmp[l] = dsk_path[l]; l++; }
+    const char *tn = "cpcdsk.tmp";
+    for (l = sl; *tn; tn++) tmp[l++] = *tn;
+    tmp[l] = 0;
+    int f = zxv_file_open(tmp, ZXV_O_WRITE | ZXV_O_CREATE | ZXV_O_TRUNC);
+    if (f < 0) return 0;
+    uint8_t hd[256];
+    ext_header(hd, ntr, nsd, nsz);
+    zxv_file_write(f, hd, 256);
+    uint32_t pos = 256, where = 0;
+    for (int t = 0; t < ntr; t++)
+        for (int sd = 0; sd < nsd; sd++) {
+            uint32_t n = nsz[t * nsd + sd];
+            if (t == c && sd == h) {
+                where = pos;
+                memset(cp_buf, 0, sizeof cp_buf);
+                for (uint32_t d = 0; d < n; d += 256) zxv_file_write(f, cp_buf, 256);
+            } else if (n) {
+                uint32_t src = dsk_toff[t * dsk_sides + sd];
+                for (uint32_t d = 0; d < n; d += sizeof cp_buf) {
+                    uint32_t m = n - d > sizeof cp_buf ? sizeof cp_buf : n - d;
+                    zxv_file_seek(dsk_f, (int32_t)(src + d), ZXV_SEEK_SET);
+                    int r = zxv_file_read(dsk_f, cp_buf, m);
+                    if (r < (int)m) memset(cp_buf + (r > 0 ? r : 0), 0, m - (uint32_t)(r > 0 ? r : 0));
+                    zxv_file_write(f, cp_buf, m);
+                }
+            }
+            pos += n;
+        }
+    zxv_file_close(f);
+    zxv_file_close(dsk_f);
+    dsk_f = -1;
+    if (zxv_file_remove(dsk_path) < 0 || zxv_file_rename(tmp, dsk_path) < 0) return 0;
+    dsk_f = zxv_file_open(dsk_path, ZXV_O_READ | ZXV_O_WRITE);
+    if (dsk_f < 0 || dsk_parse()) { dsk_f = -1; return 0; }
+    return where;
+}
+
+/* FORMAT: la pista (c, h) con nsec sectores de tamaño n, ids[4 * i] = C H R N
+   de cada uno, llenos de fill */
+static int dsk_format(int c, int h, int n, int nsec, int gap, int fill, const uint8_t *ids)
+{
+    if (nsec > 29) nsec = 29;
+    uint32_t len = 128u << (n > 6 ? 6 : n);
+    uint32_t sz = (256 + (uint32_t)nsec * len + 255) & ~255u;
+    uint32_t off = dsk_room(c, h, sz);
+    if (!off) return 0;
+    uint8_t *t = cp_buf;
+    static const char ti[] = "Track-Info\r\n";
+    memset(t, 0, 256);
+    for (int i = 0; i < 12; i++) t[i] = (uint8_t)ti[i];
+    t[0x10] = (uint8_t)c; t[0x11] = (uint8_t)h; t[0x14] = (uint8_t)n; t[0x15] = (uint8_t)nsec;
+    t[0x16] = (uint8_t)gap; t[0x17] = (uint8_t)fill;
+    for (int i = 0; i < nsec; i++) {
+        uint8_t *e = t + 0x18 + 8 * i;
+        e[0] = ids[4 * i]; e[1] = ids[4 * i + 1]; e[2] = ids[4 * i + 2]; e[3] = ids[4 * i + 3];
+        e[6] = (uint8_t)len; e[7] = (uint8_t)(len >> 8);
+    }
+    zxv_file_seek(dsk_f, (int32_t)off, ZXV_SEEK_SET);
+    zxv_file_write(dsk_f, t, 256);
+    memset(t, fill, 256);
+    for (uint32_t d = 256; d < sz; d += 256) zxv_file_write(dsk_f, t, 256);
+    trk_key = -1;
+    return 1;
 }
 
 static struct {
@@ -864,12 +1052,17 @@ static struct {
     int hu, mt_sk, op;               /* la orden en curso */
     uint8_t C, H, R, N, EOT;
     uint32_t xoff, xleft, xstored;   /* el sector en curso: dónde, lo que falta, lo que hay en el fichero */
-    int xsec, rid, count;
+    int xsec, idx, count;            /* idx: el sector que pasa por la cabeza */
     uint8_t st1, st2;
+    int nfmt;                        /* FORMAT: los bytes de los ids que van llegando */
+    uint8_t fmt[29 * 4];
 } fdc;
+static uint32_t weak_ctr;
 static uint8_t fbuf[512];
 static uint32_t fbuf_off = 0xFFFFFFFFu;
 static int fbuf_len, fbuf_dirty;
+
+static void fbuf_drop(void) { fbuf_off = 0xFFFFFFFFu; fbuf_len = 0; }
 
 static void fbuf_flush(void)
 {
@@ -909,19 +1102,37 @@ static void fdc_short(int n, uint8_t a, uint8_t b)
 
 static int drive_ready(void) { return (fdc.hu & 1) == 0 && dsk_f >= 0; }
 
-/* Busca el sector R en la pista y prepara su transferencia; 0 si no está */
+/* Busca el sector R en la pista (desde el que pasa por la cabeza) y prepara
+   su transferencia; 0 si no está */
 static int fdc_find(void)
 {
     int n = dsk_track(fdc.pcn, (fdc.hu >> 2) & 1);
-    for (int i = 0; i < n; i++) {
+    for (int j = 0; j < n; j++) {
+        int i = fdc.op == 2 ? fdc.xsec : (fdc.idx + j) % n;
+        if (fdc.op == 2 && i >= n) return 0;
         const uint8_t *s = trk + 0x18 + 8 * i;
-        if (fdc.op == 2) { if (i != fdc.xsec) continue; }          /* READ TRACK: por orden */
-        else if (s[0] != fdc.C || s[1] != fdc.H || s[2] != fdc.R || s[3] != fdc.N) continue;
+        if (fdc.op != 2 && (s[0] != fdc.C || s[1] != fdc.H || s[2] != fdc.R || s[3] != fdc.N)) continue;
         fdc.xsec = i;
+        fdc.idx = (i + 1) % n;
         fdc.xoff = sec_off[i];
         fdc.xleft = fdc.N ? 128u << (fdc.N > 6 ? 6 : fdc.N) : fdc.cmd[8];
         fdc.xstored = sec_len[i];
+        uint32_t real = 128u << (s[3] > 6 ? 6 : s[3]);
+        if (dsk_ext && fdc.xstored > real && fdc.xstored % real == 0) {   /* sector débil: una de las copias */
+            uint32_t k = weak_ctr++ % (fdc.xstored / real);
+            fdc.xoff += k * real; fdc.xstored = real;
+        }
         fdc.st1 = s[4] & 0x25; fdc.st2 = s[5] & 0x61;
+        if (fdc.op == 0x05 || fdc.op == 0x09) {  /* escribir: la marca de datos borrados */
+            uint8_t m = (uint8_t)((s[5] & ~0x40) | (fdc.op == 0x09 ? 0x40 : 0));
+            if (m != s[5]) {
+                trk[0x18 + 8 * i + 5] = m;
+                fbuf_flush(); fbuf_drop();
+                zxv_file_seek(dsk_f, (int32_t)(trk_off + 0x18 + 8 * (uint32_t)i + 5), ZXV_SEEK_SET);
+                zxv_file_write(dsk_f, &m, 1);
+            }
+            fdc.st1 = 0; fdc.st2 = 0;
+        }
         return 1;
     }
     return 0;
@@ -982,7 +1193,8 @@ static void fdc_start(void)
         if (!drive_ready()) { fdc_result(st0 | 0x48, 0, 0); break; }
         int n = dsk_track(fdc.pcn, (fdc.hu >> 2) & 1);
         if (!n) { fdc_result(st0 | 0x40, 0x01, 0); break; }
-        const uint8_t *s = trk + 0x18 + 8 * (fdc.rid++ % n);
+        const uint8_t *s = trk + 0x18 + 8 * (fdc.idx % n);
+        fdc.idx = (fdc.idx + 1) % n;
         fdc.C = s[0]; fdc.H = s[1]; fdc.R = s[2]; fdc.N = s[3];
         fdc_result(st0, 0, 0);
         break;
@@ -1002,9 +1214,13 @@ static void fdc_start(void)
         fdc.phase = writing ? 2 : 1;
         break;
     }
-    case 0x0D:                                   /* FORMAT: no se puede */
-        fdc.C = fdc.H = fdc.R = fdc.N = 0;
-        fdc_result(st0 | 0x40, 0x02, 0);
+    case 0x0D:                                   /* FORMAT: llegan los ids de los sectores */
+        fdc.C = fdc.H = fdc.R = 0; fdc.N = fdc.cmd[2];
+        if (!drive_ready()) { fdc_result(st0 | 0x48, 0, 0); break; }
+        if (dsk_wp) { fdc_result(st0 | 0x40, 0x02, 0); break; }
+        fdc.nfmt = 0;
+        if (!fdc.cmd[3]) { fdc_result(st0, 0, 0); break; }
+        fdc.phase = 2;
         break;
     default: fdc_short(1, 0x80, 0); break;       /* orden no válida */
     }
@@ -1047,6 +1263,14 @@ static void fdc_write(uint8_t v)
         if (!fdc.ncmd) fdc.cmdlen = fdc_len[v & 0x1F];
         fdc.cmd[fdc.ncmd++] = v;
         if (fdc.ncmd >= fdc.cmdlen) { fdc.ncmd = 0; fdc_start(); }
+    } else if (fdc.phase == 2 && fdc.op == 0x0D) {
+        if (fdc.nfmt < (int)sizeof fdc.fmt) fdc.fmt[fdc.nfmt] = v;
+        fdc.nfmt++;
+        if (fdc.nfmt >= 4 * fdc.cmd[3]) {
+            uint8_t st0 = (uint8_t)(fdc.hu & 7);
+            int ok = dsk_format(fdc.pcn, (fdc.hu >> 2) & 1, fdc.cmd[2], fdc.cmd[3], fdc.cmd[4], fdc.cmd[5], fdc.fmt);
+            fdc_result(ok ? st0 : st0 | 0x40, ok ? 0 : 0x02, 0);
+        }
     } else if (fdc.phase == 2) {
         if (fdc.xleft) {
             if (fdc.xstored) { *fbyte(fdc.xoff, 1) = v; fdc.xoff++; fdc.xstored--; }
@@ -1106,22 +1330,34 @@ static int dsk_boot_file(void)
 /* ------------------------------------------------------------------ */
 /* Pantalla                                                             */
 /*                                                                      */
-/* Cada línea del CPC (80 bytes) se dibuja en una línea de la página de */
-/* ZX-V (512 puntos de 4 bits, 64 palabras) de 5 en 5 bytes: 5 bytes son */
-/* 32 puntos, 4 palabras. tb0..tb4[modo][byte] es lo que pone cada uno   */
-/* de los 5 bytes en esas palabras (el 0 en la primera, el 1 en la       */
-/* primera y la segunda...). En los modos 0 y 1 cada punto de ZX-V toma  */
-/* el del CPC que tiene debajo de su centro, y el valor es la pluma; en  */
-/* el modo 2 son 1 (pluma 1), 2 (pluma 0) o 3 (las dos: el color mezcla).*/
+/* La pantalla es la del monitor: cada línea del CRTC se dibuja cuando   */
+/* acaba (con la paleta, el modo y la memoria de ese momento) en una    */
+/* fila de la página de ZX-V, de 512 puntos de 4 bits. Hay dos ventanas: */
+/* la normal, 40 caracteres y 200 líneas (las de la pantalla del CPC),   */
+/* y la de overscan, 48 caracteres y 272 líneas (todo lo que enseña un   */
+/* monitor), que se pone sola cuando el CRTC enseña algo fuera de la     */
+/* normal y se quita cuando lleva un segundo sin hacerlo. La tabla por    */
+/* línea de ZX-V estira las filas a las 384 líneas de dentro, y su borde */
+/* (el de fuera) lleva el color del borde del CPC en cada línea.         */
+/*                                                                      */
+/* De ancho, en la ventana normal 5 bytes son 32 puntos (4 palabras) y en */
+/* la de overscan 3 bytes son 16 (2 palabras): tb0..tb4 y ot0..ot2      */
+/* [modo][byte] son lo que pone cada byte en sus palabras. En los modos  */
+/* 0 y 1 cada punto de ZX-V toma el del CPC que tiene debajo de su       */
+/* centro, y el valor es la pluma; en el modo 2 son 1 (pluma 1), 2       */
+/* (pluma 0) o 3 (las dos: el color mezcla).                            */
 /*                                                                      */
 /* Las paletas: cada línea pide unos colores en unos huecos (modo 0: las */
 /* 16 plumas en 0-15; modo 1: las 4 en 0-3 y el borde en 15; modo 2: la  */
 /* 1, la 0 y la mezcla en 1-3 y el borde en 15) y se queda con una de las */
-/* 4 paletas de ZX-V que los tenga o que tenga sitio para ellos. Casi    */
-/* siempre basta con la 0. El borde de fuera (la tabla por línea) va con */
-/* la paleta 0, así que sus colores se buscan allí.                      */
+/* 4 paletas de ZX-V que los tenga o que tenga sitio para ellos. Si un   */
+/* color cambia a media línea, la línea se parte en trozos y los puntos  */
+/* de cada trozo se cambian a los huecos de sus colores.                 */
 
-static uint32_t tb0[3][256], tb1[3][256][2], tb2[3][256][2], tb3[3][256][2], tb4[3][256];
+static uint32_t tb1[3][256][2], tb2[3][256][2], tb3[3][256][2];
+static uint32_t (*const tb0)[256] = (uint32_t (*)[256])(uintptr_t)(T0 + 0x6000);   /* 3 KB */
+static uint32_t (*const tb4)[256] = (uint32_t (*)[256])(uintptr_t)(T1 + 0x4000);   /* 3 KB */
+static uint32_t ot0[3][256], ot1[3][256][2], ot2[3][256];
 static uint16_t hw565[32];
 static const char hwrgb[32][4] = {
     "111", "111", "021", "221", "001", "201", "011", "211", "201", "221", "220", "222", "200", "202", "210", "212",
@@ -1138,43 +1374,69 @@ static int pen_of(int m, int b, int p)
     }
 }
 
+/* nb bytes en nout puntos: w[byte][palabra] */
+static void group_fill(int m, int b, int nb, int nout, uint32_t w[5][5])
+{
+    int ppb = m == 0 ? 2 : m == 1 ? 4 : 8, npx = nb * ppb;
+    memset(w, 0, 25 * sizeof(uint32_t));
+    for (int j = 0; j < nout; j++) {
+        int lo, hi;
+        if (m < 2) lo = hi = ((2 * j + 1) * npx) / (2 * nout);
+        else { lo = (j * npx) / nout; hi = ((j + 1) * npx - 1) / nout; }
+        for (int px = lo; px <= hi; px++) {
+            int k = px / ppb, pen = pen_of(m, b, px % ppb);
+            uint32_t v = m < 2 ? (uint32_t)pen : pen ? 1u : 2u;
+            w[k][j >> 3] |= v << (4 * (j & 7));
+        }
+    }
+}
+
 static void tables_init(void)
 {
     static const uint8_t l5[3] = { 0, 16, 31 }, l6[3] = { 0, 32, 63 };
     for (int i = 0; i < 32; i++)
         hw565[i] = (uint16_t)(l5[hwrgb[i][0] - '0'] << 11 | l6[hwrgb[i][1] - '0'] << 5 | l5[hwrgb[i][2] - '0']);
-    for (int m = 0; m < 3; m++) {
-        int ppb = m == 0 ? 2 : m == 1 ? 4 : 8, npx = 5 * ppb;
+    uint32_t w[5][5];
+    for (int m = 0; m < 3; m++)
         for (int b = 0; b < 256; b++) {
-            uint32_t w[5][5];                    /* [byte][palabra] */
-            memset(w, 0, sizeof w);
-            for (int j = 0; j < 32; j++) {
-                int lo, hi;
-                if (m < 2) lo = hi = ((2 * j + 1) * npx) / 64;
-                else { lo = (j * 5) / 4; hi = ((j + 1) * 5 - 1) / 4; }
-                for (int s = lo; s <= hi; s++) {
-                    int k = s / ppb, pen = pen_of(m, b, s % ppb);
-                    uint32_t v = m < 2 ? (uint32_t)pen : pen ? 1u : 2u;
-                    w[k][j >> 3] |= v << (4 * (j & 7));
-                }
-            }
+            group_fill(m, b, 5, 32, w);
             tb0[m][b] = w[0][0];
             tb1[m][b][0] = w[1][0]; tb1[m][b][1] = w[1][1];
             tb2[m][b][0] = w[2][1]; tb2[m][b][1] = w[2][2];
             tb3[m][b][0] = w[3][2]; tb3[m][b][1] = w[3][3];
             tb4[m][b] = w[4][3];
+            group_fill(m, b, 3, 16, w);
+            ot0[m][b] = w[0][0];
+            ot1[m][b][0] = w[1][0]; ot1[m][b][1] = w[1][1];
+            ot2[m][b] = w[2][1];
         }
-    }
 }
 
 /* Las paletas de ZX-V: el color de cada hueco y los que ya usa la imagen */
 #define NONE 0x10000u
 static uint16_t tab_col[4][16], tab_used[4];
 static int tab_dirty = 0xF, last_tab;
-static uint8_t row_tab[ROWS];        /* la paleta de cada línea de la página que se dibuja */
-static uint8_t line_hw[320];         /* el color del borde en cada línea del monitor */
+static uint8_t row_tab[ROWS];        /* la paleta de cada fila de la página que se dibuja */
+static uint8_t line_hw[400];         /* el color del borde en cada línea del monitor */
 static int mline;                    /* la línea del monitor (desde la VSYNC) */
 static uint8_t line_mode;            /* el modo, tomado en la HSYNC */
+
+/* Las ventanas: la normal y la de overscan */
+static int ov, ov_need, ov_hold, fr_ov, lt_ov = -1;
+static int line_t;                   /* el T en que empezó la línea */
+#define WIN_TOP(o)   ((o) ? 32 : 72)
+#define WIN_ROWS(o)  ((o) ? 272 : 200)
+#define WIN_CHARS(o) ((o) ? 48 : 40)
+
+/* La línea que se está dibujando: su fila, cómo empezó y los cambios de
+   color que ha habido (en qué carácter) */
+#define MAXEV 24
+static struct {
+    int row;
+    uint8_t col[17], mode;
+    int nev;
+    uint8_t ev_hc[MAXEV], ev_pen[MAXEV], ev_col[MAXEV];
+} ln = { -1 };
 
 static uint16_t mix565(uint16_t a, uint16_t b)
 {
@@ -1212,17 +1474,22 @@ static int tab_alloc(const uint32_t *need)
     return best;
 }
 
-/* La paleta de una línea en el modo m (4 = toda borde): deja la paleta y el
-   hueco del borde */
-static uint32_t lp_ver;
+/* La paleta de una línea en el modo m (4 = toda borde) con los colores col
+   (nb: si tiene borde): deja la paleta y el hueco del borde */
+static uint8_t lp_col[17];
 static int lp_mode = -1, lp_tab, lp_bslot;
 
-static void line_palette(int m)
+static void line_palette(int m, const uint8_t *col, int nb)
 {
-    if (lp_ver == pal_ver && lp_mode == m) return;
+    if (!nb && m != 4) m += 8;
+    if (lp_mode == m) {
+        int i = 0;
+        while (i < 17 && lp_col[i] == col[i]) i++;
+        if (i == 17) return;
+    }
     uint32_t need[16];
     uint16_t c[17];
-    for (int i = 0; i < 17; i++) c[i] = hw565[ga_col[i]];
+    for (int i = 0; i < 17; i++) c[i] = hw565[col[i]];
     for (int i = 0; i < 16; i++) need[i] = NONE;
     int bs = 15, np = 0;
     switch (m) {
@@ -1230,6 +1497,10 @@ static void line_palette(int m)
     case 3: for (int i = 0; i < 16; i++) need[i] = c[i & 3]; np = 4; break;
     case 1: for (int i = 0; i < 4; i++) need[i] = c[i]; need[15] = c[16]; break;
     case 2: need[2] = c[0]; need[1] = c[1]; need[3] = mix565(c[0], c[1]); need[15] = c[16]; break;
+    case 8: for (int i = 0; i < 16; i++) need[i] = c[i]; break;
+    case 11: for (int i = 0; i < 16; i++) need[i] = c[i & 3]; break;
+    case 9: for (int i = 0; i < 4; i++) need[i] = c[i]; break;
+    case 10: need[2] = c[0]; need[1] = c[1]; need[3] = mix565(c[0], c[1]); break;
     default: need[15] = c[16]; break;
     }
     if (np) {                                    /* el borde, en una pluma de su color o la más parecida */
@@ -1244,7 +1515,32 @@ static void line_palette(int m)
     lp_tab = tab_alloc(need);
     lp_bslot = bs;
 done:
-    lp_ver = pal_ver; lp_mode = m;
+    for (int i = 0; i < 17; i++) lp_col[i] = col[i];
+    lp_mode = m;
+}
+
+/* El color del valor v (o del borde, v = 16) en el modo m */
+static uint16_t value_col(int m, int v, const uint8_t *col)
+{
+    if (v == 16) return hw565[col[16]];
+    switch (m) {
+    case 0: return hw565[col[v]];
+    case 3: return hw565[col[v & 3]];
+    case 1: return hw565[col[v & 3]];
+    default: return v == 1 ? hw565[col[1]] : v == 2 ? hw565[col[0]] : mix565(hw565[col[0]], hw565[col[1]]);
+    }
+}
+
+/* El hueco para el color c (mejor en pref): el que ya lo tiene, uno libre
+   o el más parecido */
+static int slot_for(uint32_t *need, uint16_t c, int pref)
+{
+    if (pref >= 0 && (need[pref] == c || need[pref] == NONE)) { need[pref] = c; return pref; }
+    for (int i = 0; i < 16; i++) if (need[i] == c) return i;
+    for (int i = 15; i >= 0; i--) if (need[i] == NONE) { need[i] = c; return i; }
+    int b = 0, bd = 1 << 30;
+    for (int i = 0; i < 16; i++) { int d = dist565((uint16_t)need[i], c); if (d < bd) { bd = d; b = i; } }
+    return b;
 }
 
 static int vis_page;
@@ -1257,62 +1553,163 @@ static void fill_row(volatile uint32_t *d, int slot)
     for (int i = 0; i < 64; i++) d[i] = w;
 }
 
-/* Dibuja la línea del monitor mline en la fila row de la página */
-static void render_row(int row)
+static void set_nib(volatile uint8_t *b8, int x, int v)
 {
+    uint8_t o = b8[x >> 1];
+    b8[x >> 1] = (uint8_t)((x & 1) ? (o & 0x0F) | v << 4 : (o & 0xF0) | v);
+}
+
+#define MAXSEG 8
+
+/* Dibuja la línea que acaba en su fila de la página */
+/* Los puntos x0..x1-1 de una fila (de a dos en un byte): llenar y traducir */
+static void fill_nibs(volatile uint8_t *b, int x0, int x1, int v)
+{
+    if (x0 & 1) { set_nib(b, x0, v); x0++; }
+    uint8_t vv = (uint8_t)(v | v << 4);
+    for (; x0 + 1 < x1; x0 += 2) b[x0 >> 1] = vv;
+    if (x0 < x1) set_nib(b, x0, v);
+}
+
+static void xlat_nibs(volatile uint8_t *b, int x0, int x1, const uint8_t *t)
+{
+    if (x0 & 1) { set_nib(b, x0, t[b[x0 >> 1] >> 4]); x0++; }
+    for (; x0 + 1 < x1; x0 += 2) {
+        uint8_t o = b[x0 >> 1];
+        b[x0 >> 1] = (uint8_t)(t[o & 15] | t[o >> 4] << 4);
+    }
+    if (x0 < x1) set_nib(b, x0, t[b[x0 >> 1] & 15]);
+}
+
+static void render_row(void)
+{
+    int row = ln.row;
     volatile uint32_t *d = back + row * 64;
-    int m = line_mode & 3, r0 = crtc[0] + 1, r1 = crtc[1];
-    int hs = (int)crtc[2] - 46;                  /* lo que se corre la imagen */
-    if (!vdisp || !r1) {
-        line_palette(4);
-        fill_row(d, lp_bslot);
+    volatile uint8_t *b8 = (volatile uint8_t *)d;
+    int m = ln.mode & 3, r0 = crtc[0] + 1, r1 = crtc[1];
+    int wc = WIN_CHARS(ov), hs = (int)crtc[2] - 46 - (ov ? 4 : 0);
+    int disp = vdisp && r1 && (crtc[8] & 0x30) != 0x30;
+
+    /* Los trozos: dónde empieza cada uno (en puntos) y sus colores */
+    int nseg = 1, sx[MAXSEG + 1];
+    uint8_t scol[MAXSEG][17];
+    for (int i = 0; i < 17; i++) scol[0][i] = ln.col[i];
+    sx[0] = 0;
+    for (int e = 0; e < ln.nev; e++) {
+        int x = ((int)ln.ev_hc[e] - hs) * 512 / wc;
+        if (x >= 512) break;
+        if (x <= 0) { scol[0][ln.ev_pen[e]] = ln.ev_col[e]; continue; }
+        if (x != sx[nseg - 1]) {
+            if (nseg >= MAXSEG) break;
+            for (int i = 0; i < 17; i++) scol[nseg][i] = scol[nseg - 1][i];
+            sx[nseg++] = x;
+        }
+        scol[nseg - 1][ln.ev_pen[e]] = ln.ev_col[e];
+    }
+    sx[nseg] = 512;
+
+    uint64_t bord = 0;                           /* los caracteres de borde */
+    if (!disp) {
+        if (nseg == 1) {
+            line_palette(4, scol[0], 1);
+            fill_row(d, lp_bslot);
+            row_tab[row] = (uint8_t)lp_tab;
+            return;
+        }
+        bord = ~0ull;
+        m = 1;
+    } else {
+        uint8_t src[96];
+        for (int w = 0; w < wc; w++) {
+            int hc = hs + w;
+            if (hc < 0 || hc >= r1 || hc >= r0) { src[2 * w] = src[2 * w + 1] = 0; bord |= 1ull << w; continue; }
+            uint32_t ma = (ma_row + (uint32_t)hc) & 0x3FFF;
+            uint32_t a = ((ma & 0x3FF) << 1) | ((uint32_t)(ra & 7) << 11);
+            const uint8_t *p = ram_base[(ma >> 12) & 3] + a;
+            src[2 * w] = p[0]; src[2 * w + 1] = p[1];
+        }
+        int tm = m == 3 ? 0 : m;
+        const uint8_t *s = src;
+        volatile uint32_t *o = d;
+        if (!ov) {
+            for (int k = 0; k < 16; k++, s += 5, o += 4) {
+                const uint32_t *e1 = tb1[tm][s[1]], *e2 = tb2[tm][s[2]], *e3 = tb3[tm][s[3]];
+                o[0] = tb0[tm][s[0]] | e1[0];
+                o[1] = e1[1] | e2[0];
+                o[2] = e2[1] | e3[0];
+                o[3] = e3[1] | tb4[tm][s[4]];
+            }
+        } else {
+            for (int k = 0; k < 32; k++, s += 3, o += 2) {
+                const uint32_t *e1 = ot1[tm][s[1]];
+                o[0] = ot0[tm][s[0]] | e1[0];
+                o[1] = e1[1] | ot2[tm][s[2]];
+            }
+        }
+    }
+
+    if (nseg == 1) {
+        line_palette(m, scol[0], bord != 0);
         row_tab[row] = (uint8_t)lp_tab;
+        if (bord)                                /* el borde, carácter a carácter */
+            for (int w = 0; w < wc; w++)
+                if (bord >> w & 1) fill_nibs(b8, w * 512 / wc, (w + 1) * 512 / wc, lp_bslot);
         return;
     }
-    line_palette(m);
-    row_tab[row] = (uint8_t)lp_tab;
-    uint8_t src[80];
-    uint64_t bord = 0;                           /* los caracteres de borde */
-    for (int w = 0; w < 40; w++) {
-        int hc = hs + w;
-        if (hc < 0 || hc >= r1 || hc >= r0) { src[2 * w] = src[2 * w + 1] = 0; bord |= 1ull << w; continue; }
-        uint32_t ma = (ma_row + (uint32_t)hc) & 0x3FFF;
-        uint32_t a = ((ma & 0x3FF) << 1) | ((uint32_t)(ra & 7) << 11);
-        const uint8_t *p = ram_base[(ma >> 12) & 3] + a;
-        src[2 * w] = p[0]; src[2 * w + 1] = p[1];
+
+    /* Con trozos: los huecos de los colores de todos, y los puntos de cada
+       trozo cambiados a los suyos */
+    uint32_t need[16];
+    uint8_t tr[MAXSEG][17];
+    for (int i = 0; i < 16; i++) need[i] = NONE;
+    int nv = m == 0 || m == 3 ? 16 : 4;
+    for (int k = 0; k < nseg; k++) {
+        for (int v = (m == 2); v < nv; v++) tr[k][v] = (uint8_t)slot_for(need, value_col(m, v, scol[k]), v);
+        if (bord) tr[k][16] = (uint8_t)slot_for(need, value_col(m, 16, scol[k]), m == 1 || m == 2 ? 15 : -1);
     }
-    int tm = m == 3 ? 0 : m;
-    const uint8_t *s = src;
-    for (int k = 0; k < 16; k++, s += 5, d += 4) {
-        const uint32_t *e1 = tb1[tm][s[1]], *e2 = tb2[tm][s[2]], *e3 = tb3[tm][s[3]];
-        d[0] = tb0[tm][s[0]] | e1[0];
-        d[1] = e1[1] | e2[0];
-        d[2] = e2[1] | e3[0];
-        d[3] = e3[1] | tb4[tm][s[4]];
-    }
-    if (bord) {                                  /* el borde, punto a punto */
-        volatile uint8_t *b8 = (volatile uint8_t *)(back + row * 64);
-        for (int w = 0; w < 40; w++) {
-            if (!(bord >> w & 1)) continue;
-            for (int x = w * 64 / 5; x < (w + 1) * 64 / 5; x++) {
-                uint8_t v = b8[x >> 1];
-                b8[x >> 1] = (uint8_t)((x & 1) ? (v & 0x0F) | lp_bslot << 4 : (v & 0xF0) | lp_bslot);
-            }
+    row_tab[row] = (uint8_t)tab_alloc(need);
+    lp_mode = -1;
+    for (int k = 0; k < nseg; k++) {
+        int same = 1;
+        for (int v = (m == 2); v < nv && same; v++) if (tr[k][v] != v) same = 0;
+        /* carácter a carácter: el borde se llena, lo demás se traduce */
+        for (int w = sx[k] * wc / 512; w < wc; w++) {
+            int x0 = w * 512 / wc, x1 = (w + 1) * 512 / wc;
+            if (x0 >= sx[k + 1]) break;
+            if (x0 < sx[k]) x0 = sx[k];
+            if (x1 > sx[k + 1]) x1 = sx[k + 1];
+            if (x0 >= x1) continue;
+            if (bord >> w & 1) fill_nibs(b8, x0, x1, tr[k][16]);
+            else if (!same) xlat_nibs(b8, x0, x1, tr[k]);
         }
     }
 }
 
-/* La tabla por línea: la línea y (0-479) del cuadro de ZX-V es la línea del
-   monitor 47 + y * 25 / 48 (las 384 de dentro, las 200 de la pantalla) */
-static int mon_line(int y) { return 47 + y * 25 / 48; }
+/* La línea del monitor que sale en la línea y (0-479) del cuadro de ZX-V */
+static int win_mline(int y, int o)
+{
+    int v = WIN_TOP(o) * 384 + (y - 48) * WIN_ROWS(o);
+    v = v < 0 ? 0 : v / 384;
+    return v < 400 ? v : 399;
+}
+
+static void linetab_rows(int o)
+{
+    for (int y = 0; y < 480; y++) {
+        volatile uint8_t *e = (volatile uint8_t *)(uintptr_t)(ZXV_LINE_TABLE + 8u * (uint32_t)y);
+        int src = y >= 48 && y < 432 ? (y - 48) * WIN_ROWS(o) / 384 : 0;
+        e[4] = (uint8_t)src; e[5] = (uint8_t)(src >> 8);
+    }
+    lt_ov = o;
+}
 
 static void linetab_init(void)
 {
     for (int y = 0; y < 480; y++) {
         volatile uint8_t *e = (volatile uint8_t *)(uintptr_t)(ZXV_LINE_TABLE + 8u * (uint32_t)y);
-        int src = y >= 48 && y < 432 ? mon_line(y) - 72 : 0;
-        e[0] = 0; e[1] = 0; e[2] = 0xFF; e[3] = 0xFF; e[4] = (uint8_t)src; e[5] = (uint8_t)(src >> 8); e[6] = 0; e[7] = 0;
+        e[0] = 0; e[1] = 0; e[2] = 0xFF; e[3] = 0xFF; e[6] = 0; e[7] = 0;
     }
+    linetab_rows(0);
 }
 
 static void palettes_write(void)
@@ -1339,13 +1736,14 @@ static int border_slot(uint16_t c)
 /* La imagen hecha, a la vista: paletas, tabla por línea y la otra página */
 static void frame_show(void)
 {
-    int last = -1, slot = 0;
+    int last = -1, slot = 0, n = WIN_ROWS(fr_ov);
+    if (lt_ov != fr_ov) linetab_rows(fr_ov);
     for (int y = 0; y < 480; y++) {
         volatile uint8_t *e = (volatile uint8_t *)(uintptr_t)(ZXV_LINE_TABLE + 8u * (uint32_t)y);
-        int ml = mon_line(y), hw = line_hw[ml];
+        int hw = line_hw[win_mline(y, fr_ov)];
         if (hw != last) { slot = border_slot(hw565[hw]); last = hw; }
         e[0] = (uint8_t)slot;
-        e[1] = y >= 48 && y < 432 ? row_tab[ml - 72] : 0;
+        e[1] = y >= 48 && y < 432 ? row_tab[(y - 48) * n / 384] : 0;
     }
     palettes_write();
     REG8(ZXV_V_REMAP) = 0;
@@ -1432,7 +1830,16 @@ static void io_write(void *c, uint16_t p, uint8_t v)
         else if (p & 0x4000) {                               /* Gate Array */
             switch (v >> 6) {
             case 0: ga_pen = (v & 0x10) ? 16 : v & 15; break;
-            case 1: if (ga_col[ga_pen] != (v & 31)) { ga_col[ga_pen] = v & 31; pal_ver++; } break;
+            case 1:
+                if (ga_col[ga_pen] != (v & 31)) {
+                    if (ln.row >= 0 && ln.nev < MAXEV) {
+                        int hc = (z.cyc - line_t) >> 2;
+                        ln.ev_hc[ln.nev] = (uint8_t)(hc > 255 ? 255 : hc < 0 ? 0 : hc);
+                        ln.ev_pen[ln.nev] = ga_pen; ln.ev_col[ln.nev++] = v & 31;
+                    }
+                    ga_col[ga_pen] = v & 31;
+                }
+                break;
             case 2:
                 ga_rmr = v; ga_mode = v & 3;
                 if (v & 0x10) { r52 = 0; irq = 0; }
@@ -1482,7 +1889,7 @@ static void mem_write(void *c, uint16_t a, uint8_t v) { (void)c; wr(a, v); }
 #define MIN_FRAME 64000
 #define MAX_FRAME 100000
 
-static int line_t, next_line, hs_t, hs_pending, frame_done, cyc_frame;
+static int next_line, hs_t, hs_pending, frame_done, cyc_frame;
 
 static void hsync_event(void)
 {
@@ -1493,13 +1900,22 @@ static void hsync_event(void)
 
 static void line_start(void)
 {
+    if (ln.row >= 0) render_row();               /* la línea que acaba */
     int vs = crtc_line();
     if (vs && line_t >= MIN_FRAME) frame_done = 1;
     if (line_t >= MAX_FRAME) frame_done = 1;
     if (frame_done) mline = 0;
-    if (mline < 320) line_hw[mline] = ga_col[16];
-    int row = mline - 72;
-    if (row >= 0 && row < ROWS && !no_draw) render_row(row);
+    if (mline < 400) line_hw[mline] = ga_col[16];
+    if (vdisp && crtc[1]) {                      /* ¿algo fuera de la ventana normal? */
+        int h = (int)crtc[2] - 46, w = crtc[1] < crtc[0] + 1 ? crtc[1] : crtc[0] + 1;
+        if (mline < 72 || mline >= 272 || h > 0 || w > h + 40) ov_need = 1;
+    }
+    int row = mline - WIN_TOP(ov);
+    ln.row = row >= 0 && row < WIN_ROWS(ov) && !no_draw ? row : -1;
+    if (ln.row >= 0) {
+        for (int i = 0; i < 17; i++) ln.col[i] = ga_col[i];
+        ln.mode = line_mode; ln.nev = 0;
+    }
     if (mline < 1000) mline++;
     int len = (crtc[0] + 1) * 4;
     next_line = line_t + len;
@@ -1537,6 +1953,33 @@ static int idle_loop(int lim)
     return 1;
 }
 
+/* El bucle de la ROM que espera un flanco de la cinta (0x29DF en el 464,
+   y sus copias): LD A,C / ADD A,2 / LD C,A / JR C,fuera / IN A,(C) / XOR L /
+   AND 0x80 / JR NZ,bucle, 64 T cada vuelta. Mientras la cinta no cambia de
+   nivel, se dan de golpe las vueltas que caben (C cuenta el tiempo). */
+static const uint8_t edge_pat[13] = { 0x79, 0xC6, 0x02, 0x4F, 0x38, 0, 0xED, 0x78, 0xAD, 0xE6, 0x80, 0x20, 0xF3 };
+
+static int edge_loop(int lim)
+{
+    uint16_t pc = z.PC;
+    for (int i = 1; i < 13; i++) if (i != 5 && rd((uint16_t)(pc + i)) != edge_pat[i]) return 0;
+    if ((z.cyc & 3) || z.B != 0xF5) return 0;
+    tape_advance(tape_now());
+    if (!tape_play || !(((gl << 7) ^ z.L) & 0x80)) return 0;
+    int32_t room = (int32_t)(seg_end - tape_now()) - 64;
+    if (room < 64) return 0;
+    uint32_t k = (uint32_t)room / 64u, kc = (255u - z.C) / 2u, kl = (uint32_t)(lim - z.cyc) / 64u;
+    if (k > kc) k = kc;
+    if (k > kl) k = kl;
+    if (!k) return 0;
+    z.C = (uint8_t)(z.C + 2 * k);
+    z.A = 0x80; z.F = F_S | F_H;
+    z.cyc += (int)(64 * k);
+    z.R = (uint8_t)((z.R & 0x80) | ((z.R + 9 * k) & 0x7F));
+    z.MEMPTR = (uint16_t)((z.B << 8 | z.C) + 1); z.Q = 0;
+    return 1;
+}
+
 static void run_cpu(int lim)
 {
     while (z.cyc < lim) {
@@ -1553,6 +1996,9 @@ static void run_cpu(int lim)
         }
         if (trap_on && z.PC == cas_read_addr && rmap[0] == rom_os && cas_trap()) continue;
         if (rd(z.PC) == 0x0B && idle_loop(lim)) continue;
+#ifndef NO_EDGE
+        if (tape_play && rd(z.PC) == 0x79 && edge_loop(lim)) continue;
+#endif
         z80f_step(&z);
     }
 }
@@ -1562,6 +2008,9 @@ static void run_cpu(int lim)
 static void find_cas_read(void)
 {
     trap_on = 0;
+#ifdef NO_TRAP                               /* para probar: la cinta, siempre por pulsos */
+    return;
+#endif
     if (tape_f < 0) return;
     if (!cas_read_addr) {
         if (rd(0xBCA1) != 0xCF) return;
@@ -1583,6 +2032,10 @@ static void run_frame(void)
         if (z.cyc >= next_line) { line_t = next_line; line_start(); }
     }
     cyc_frame = line_t;
+    fr_ov = ov;                                  /* la ventana de esta imagen, y la de la siguiente */
+    if (ov_need) { ov_hold = 50; ov = 1; }
+    else if (ov_hold && !--ov_hold) ov = 0;
+    ov_need = 0;
     z.cyc -= cyc_frame; next_line -= cyc_frame; hs_t -= cyc_frame; line_t = 0;
     tape_base += (uint32_t)cyc_frame;
     if (tape_play) tape_advance(tape_base);
@@ -1595,7 +2048,7 @@ static void machine_reset(void)
     Z80Bus bus = { mem_read, mem_write, io_read, io_write, 0, 0, 0, 0, 0, 0 };
     for (int b = 0; b < (is6128 ? 8 : 4); b++) memset(bank(b), 0, 16384);
     ga_rmr = 0; ga_mode = 0; ram_cfg = 0; rom_sel = 0; ga_pen = 0;
-    memset(ga_col, 20, sizeof ga_col); pal_ver++;
+    memset(ga_col, 20, sizeof ga_col);
     map_update();
     memset(crtc, 0, sizeof crtc); crtc_sel = 0;
     crtc[0] = 63; crtc[1] = 40; crtc[2] = 46; crtc[3] = 0x8E; crtc[4] = 38; crtc[6] = 25; crtc[7] = 30; crtc[9] = 7;
@@ -1607,7 +2060,7 @@ static void machine_reset(void)
     fdc_reset();
     z80f_init(&z, bus);
     z80f_reset(&z);
-    z.cyc = 0; line_t = 0; next_line = 0; hs_pending = 0; mline = 0;
+    z.cyc = 0; line_t = 0; next_line = 0; hs_pending = 0; mline = 0; ln.row = -1;
     snd_silence();
     cas_read_addr = 0;
     if (tape_f >= 0) tape_rewind();
@@ -1757,7 +2210,6 @@ static const char *load_sna(const char *name)
     z.L_ = h[0x2C]; z.H_ = h[0x2D];
     ga_pen = h[0x2E] & 0x10 ? 16 : h[0x2E] & 15;
     for (int i = 0; i < 17; i++) ga_col[i] = h[0x2F + i] & 31;
-    pal_ver++;
     ga_rmr = h[0x40]; ga_mode = ga_rmr & 3; line_mode = ga_mode;
     ram_cfg = h[0x41] & 7;
     crtc_sel = h[0x42] & 31;
@@ -1770,8 +2222,12 @@ static const char *load_sna(const char *name)
     crtc_frame();
     if (h[0x10] >= 3) {                          /* lo que sigue del CRTC y del Gate Array */
         vc = h[0xAB] & 127; ra = h[0xAC] & 31;
+        adj = (h[0xB0] & 0x80) != 0; adj_n = h[0xAD] & 31;
+        vs_cnt = h[0xB0] & 1 ? h[0xAF] & 15 : 0;
+        vs_wait = h[0xB2] < 3 ? h[0xB2] : 0;
         r52 = h[0xB3] % 52;
         irq = h[0xB4] & 1;
+        fdc.pcn = h[0x9D] < 84 ? h[0x9D] : 0;
     }
 out:
     zxv_file_close(rf);
@@ -1779,7 +2235,7 @@ out:
     return err;
 }
 
-/* F9: un snapshot de lo que hay (versión 2): cpc00.sna, cpc01.sna... */
+/* F9: un snapshot de lo que hay (versión 3, sin comprimir): cpc00.sna, cpc01.sna... */
 static const char *save_sna(char *name)
 {
     uint8_t h[256];
@@ -1794,7 +2250,7 @@ static const char *save_sna(char *name)
     if (f < 0) return "No se puede escribir";
     memset(h, 0, sizeof h);
     memcpy(h, "MV - SNA", 8);
-    h[0x10] = 2;
+    h[0x10] = 3;
     h[0x11] = z.F; h[0x12] = z.A; h[0x13] = z.C; h[0x14] = z.B; h[0x15] = z.E; h[0x16] = z.D;
     h[0x17] = z.L; h[0x18] = z.H; h[0x19] = z.R; h[0x1A] = z.I;
     h[0x1B] = (uint8_t)z.IFF1; h[0x1C] = (uint8_t)z.IFF2;
@@ -1815,6 +2271,13 @@ static const char *save_sna(char *name)
     for (int i = 0; i < 16; i++) h[0x5B + i] = psg[i];
     h[0x6B] = is6128 ? 128 : 64;
     h[0x6D] = is6128 ? 2 : 0;
+    h[0x9C] = 1;                                 /* el motor del disco */
+    h[0x9D] = (uint8_t)fdc.pcn;
+    h[0xA4] = 0;                                 /* CRTC de tipo 0 */
+    h[0xAB] = (uint8_t)vc; h[0xAC] = (uint8_t)ra; h[0xAD] = (uint8_t)adj_n;
+    h[0xAF] = (uint8_t)vs_cnt;
+    h[0xB0] = (uint8_t)((vs_cnt ? 1 : 0) | (adj ? 0x80 : 0));
+    h[0xB2] = (uint8_t)vs_wait; h[0xB3] = (uint8_t)r52; h[0xB4] = (uint8_t)irq;
     int ok = zxv_file_write(f, h, sizeof h) == (int)sizeof h;
     for (int b = 0; b < (is6128 ? 8 : 4); b++) ok &= zxv_file_write(f, bank(b), 16384) == 16384;
     zxv_file_close(f);
@@ -1864,6 +2327,7 @@ static void screen_plain(void)
         volatile uint8_t *e = (volatile uint8_t *)(uintptr_t)(ZXV_LINE_TABLE + 8u * (uint32_t)y);
         e[0] = C_BLUE; e[1] = 0;
     }
+    linetab_rows(0);
     REG8(ZXV_V_FLAGS) = (uint8_t)(REG8(ZXV_V_FLAGS) | ZXV_VFLAG_LINETAB);
 }
 
@@ -1912,6 +2376,7 @@ static const char *open_file(const char *name, int keep)
 /* ------------------------------------------------------------------ */
 /* Selector de ficheros                                                 */
 
+#define names ((char (*)[64])(uintptr_t)VRAM(vis_page ^ 1))   /* en la página que no se ve */
 static uint8_t isdir[MAXF];
 static const char *save_msg;      /* lo que pasó con el último F9 */
 static int nfiles;
@@ -2046,8 +2511,8 @@ int main(void)
         for (int i = 0; i < 8; i++) if (v & (0x80 >> i)) w |= 0xFu << (4 * i);
         expand[v] = w;
     }
+    screen_init();                               /* borra la VRAM: antes que las tablas */
     tables_init();
-    screen_init();
     REG8(ZXV_S_AY_STEREO) = ZXV_AY_STEREO_ABC;
     if (!set_model(have464 ? 0 : 1)) {
         zxv_report_error(2, "No se pueden leer las ROM del CPC");
@@ -2102,8 +2567,32 @@ int main(void)
         acc += 50;
         if (acc < 60) continue;
         acc -= 60;
+#ifdef MEASURE
+        uint32_t m0 = zxv_time_us();
+#endif
         autotype_step();
         run_frame();
         frame_show();
+#ifdef MEASURE
+        {   /* -DMEASURE: cada 250 imágenes, medida.txt con el tiempo por imagen */
+            static uint32_t sum, mx, nf;
+            uint32_t d = zxv_time_us() - m0;
+            sum += d; if (d > mx) mx = d;
+            if (++nf == 250) {
+                static char b[2048]; static int i;
+                if (i > 2000) i = 0;
+                uint32_t v[2] = { sum / nf, mx };
+                for (int k = 0; k < 2; k++) {
+                    char t[12]; int j = 0; uint32_t x = v[k];
+                    do { t[j++] = (char)('0' + x % 10); x /= 10; } while (x);
+                    while (j) b[i++] = t[--j];
+                    b[i++] = k ? '\n' : ' ';
+                }
+                int f = zxv_file_open("medida.txt", ZXV_O_WRITE | ZXV_O_CREATE | ZXV_O_TRUNC);
+                if (f >= 0) { zxv_file_write(f, b, i); zxv_file_close(f); }
+                sum = mx = nf = 0;
+            }
+        }
+#endif
     }
 }

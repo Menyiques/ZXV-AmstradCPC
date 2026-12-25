@@ -44,7 +44,7 @@ numérico = f0-f9, f. y ENTER pequeño; los cursores son los del CPC. El
 mando 1 es el joystick 0 del CPC y el mando 2, el joystick 1; los botones 1 y
 2 son los fuegos 1 y 2.
 
-## Qué hace (fase 1, 25-12-2026)
+## Qué hace (fase 2, 25-12-2026)
 
 - Z80 a 4 MHz con las esperas del CPC: cada acceso a memoria se redondea
   a 4 T (1 µs) y la E/S también (OUT (C),r = 4 µs, OUT (n),A = 3 µs).
@@ -53,26 +53,41 @@ mando 1 es el joystick 0 del CPC y el mando 2, el joystick 1; los botones 1 y
   cada 52 líneas con su reajuste en el VSYNC.
 - CRTC 6845 por línea: R0-R9, R12-R13; el VSYNC, la línea de cada fila y
   la dirección de la pantalla se toman en cada línea, así que los cambios
-  de modo y de color a media pantalla (rasters) salen en su línea.
+  de modo y de color a media pantalla (rasters) salen en su línea, y los
+  cambios de color a media línea, en su carácter.
 - PPI 8255: la matriz del teclado (10 filas), los mandos, el motor y la
   lectura de la cinta, y el AY por el puerto C.
 - AY: al AY de ZX-V por la cola con marca de tiempo; el CPC lo lleva a
   1 MHz y ZX-V a 1,7734 MHz, así que los periodos de tono, ruido y
   envolvente se multiplican por 1,7734.
 - 6128: 128 KB con las configuraciones de banco del puerto 0x7Fxx, el
-  uPD765 con `.dsk` normal y extendido (leer, escribir, buscar, leer ID,
-  estado; formatear contesta que el disco está protegido) y la ROM AMSDOS en la ROM alta 7.
+  uPD765 con `.dsk` normal y extendido (leer, escribir, buscar, leer ID, estado,
+  formatear) y la ROM AMSDOS en la ROM alta 7. Lo que se escribe va al
+  `.dsk` de la tarjeta: si una pista formateada no cabe, crece al final del
+  fichero o el fichero se rehace (un disco normal pasa a extendido cuando
+  hace falta). Las protecciones de siempre: sectores con números raros,
+  tamaños mezclados, sectores repetidos en la pista (cada lectura da el
+  siguiente, como al girar el disco) y sectores débiles (varias copias en el
+  `.dsk` extendido, una distinta en cada lectura).
 - Cintas `.cdt`: el generador de pulsos de ZXV-Spectrum (tiempos de 3,5 MHz
-  pasados a 4 MHz), el motor por el bit 4 del puerto C. Cuando el
-  firmware llama a CAS READ con un bloque normal delante, se carga al
-  instante (los cargadores propios leen los pulsos). Mientras la cinta
-  anda, la emulación va tan deprisa como puede, sin sonido, y el bucle de
-  espera del motor de la ROM se salta de golpe.
-- Pantalla: las 200 líneas del CPC se pintan en las filas 0-199 de la
-  página oculta y la tabla por línea de ZX-V las estira a 384; de ancho,
-  los 80 bytes de cada línea van a 512 puntos (modo 1 x1,6, modo 0 x3,2,
-  modo 2 x0,8 mezclando dos puntos en un color intermedio). Los colores de
-  cada línea se reparten entre las cuatro paletas de ZX-V.
+  pasados a 4 MHz), con todos sus tipos de bloque, el motor por el bit 4
+  del puerto C. La cinta empieza a andar (el PLAY) cuando el programa lee el
+  puerto B como un cargador. Cuando el firmware llama a CAS READ (en el 464
+  y en el 6128) con un bloque normal delante, se carga al instante; los
+  cargadores propios leen los pulsos. Mientras la cinta anda, la emulación
+  va tan deprisa como puede, sin sonido, y el bucle de flancos y el de
+  espera del motor de la ROM se saltan de golpe.
+- Pantalla: cada línea del CPC se pinta al acabar, con la paleta y el modo
+  del principio de la línea y los cambios de color que hubo en ella. Hay
+  dos ventanas: la normal (40 caracteres x 200 líneas) y la de overscan
+  (48 x 272, con el borde de alrededor), que se elige sola cuando el CRTC
+  enseña algo fuera de la normal y se deja tras un segundo sin. La tabla
+  por línea de ZX-V estira las filas a 384; de ancho, cada línea va a 512
+  puntos (modo 0, 1 y 2 con un color intermedio donde dos puntos caen en
+  uno). Los colores de cada línea se reparten entre las cuatro paletas de
+  ZX-V.
+- Snapshots: se leen los `.sna` 1, 2 y 3 (comprimidos o no); F9 guarda la
+  versión 3, con el estado del CRTC y del Gate Array.
 - 50 imágenes por segundo: 5 de cada 6 VBLANK de ZX-V.
 
 ## Pruebas hechas (en el simulador de ZXV-Pi, `pc/`)
@@ -86,14 +101,36 @@ mando 1 es el joystick 0 del CPC y el mando 2, el joystick 1; los botones 1 y
   juego anda.
 - `SOUND 1,284,200`: 220 Hz durante 2 s por el canal izquierdo (ABC).
 - `MODE 2`: 80 columnas legibles.
-- F9 en mitad del juego guarda `cpc00.sna`; al abrirlo, el juego sigue.
+- F9 en mitad del juego guarda `cpc00.sna` (versión 3); al abrirlo, el juego
+  sigue donde estaba.
+- La carga por pulsos, sin el atajo de CAS READ: el mismo `.cdt` carga por
+  el bucle de la ROM (acelerado).
+- Un cargador turbo propio (bloques 0x12, 0x13 y 0x14 del TZX, 13 µs por
+  vuelta, tonos y bits con otros tiempos): carga 4 KB con la suma bien, en
+  el 464 y en el 6128.
+- La cinta en el 6128 (`|TAPE` y `RUN"`): el juego en BASIC carga y anda.
+- Una prueba propia de pantalla: overscan de 48 caracteres, rayas de
+  colores en el borde de fuera (una por línea), el color 0 cambiado a media
+  línea y el modo 0 abajo; sale todo en su sitio.
+- Una prueba propia del FDC (a mano, sin AMSDOS): formatea una pista con 5
+  sectores de 1 KB (crece al final), una pista 40 nueva y una pista de 10
+  sectores en medio (el fichero se rehace); escribe y vuelve a leer cada
+  una igual; el directorio sigue entero; un sector débil da una copia
+  distinta en cada lectura y uno repetido, las dos por turno.
+- El teclado: todas las teclas que llegan del PC (letras, números, Tab,
+  coma, punto, barra, cursores, Supr, Intro, Esc) en su sitio de la matriz;
+  el mando 1, en la fila 9 con sus seis bits.
+- El AY: tonos de periodo 100, 1000 y 2000 dan 625, 62,5 y 31 Hz (lo que
+  da el AY a 1 MHz), y la envolvente y el ruido suenan en su canal.
 
-Coste: un 6128 con la pantalla de título y música ocupa la mitad de los
-144 MHz de ZX-V.
+Coste (tiempo de ZX-V por imagen del CPC, que dura 20 ms): el BASIC, 11 ms;
+un juego en BASIC, 13 ms; el 6128 con un disco y música, 13 ms (16 en lo
+peor); la prueba de overscan con rayas y cambios a media línea, 14 ms. Es
+decir, entre el 55 y el 70 % de ZX-V. `CFLAGS=-DMEASURE sh build.sh` hace
+una versión que lo apunta en `medida.txt`.
 
-Falta probar: cargadores con pulsos propios (Speedlock y demás), la carga
-de cinta en el 6128, los mandos, las rasters de demos reales y escribir en
-un disco.
+Falta probar: cargadores comerciales (Speedlock, Alkatraz...) y demos
+reales con trucos del CRTC.
 
 ## Herramientas
 
@@ -101,6 +138,11 @@ un disco.
 AMSDOS):
 
     python tools/mkcdt.py salida.cdt fichero[:NOMBRE[:tipo[:carga[:entrada]]]] ...
+
+`tools/mkdsk.py` hace un `.dsk` de datos (40 pistas, 9 sectores de 512
+bytes) con ficheros:
+
+    python tools/mkdsk.py salida.dsk fichero[:NOMBRE.EXT[:tipo[:carga[:entrada]]]] ...
 
 ## Compilar
 
