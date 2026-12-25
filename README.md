@@ -129,8 +129,28 @@ peor); la prueba de overscan con rayas y cambios a media línea, 14 ms. Es
 decir, entre el 55 y el 70 % de ZX-V. `CFLAGS=-DMEASURE sh build.sh` hace
 una versión que lo apunta en `medida.txt`.
 
-Falta probar: cargadores comerciales (Speedlock, Alkatraz...) y demos
-reales con trucos del CRTC.
+Con programas de verdad (de descarga libre; no van en el repositorio):
+
+| Programa | Qué es | Resultado |
+|---|---|---|
+| Batman Forever (Batman Group, 2011), disco de dos caras | demo de overscan y trucos del CRTC | llega hasta el final de lo probado (unos 3 minutos): imágenes de overscan, rasters, textos; una escena enseña ruido en la mitad de abajo (sin referencia para saber si es así). 14,7 ms por imagen de media |
+| Phortem (Condense, 2013) | demo | arranca y pasa por varias partes con imágenes de overscan; 14 ms |
+| Still Rising (Vanity) | demo | anda; 17,2 ms |
+| Megablasters (2015) | juego de 128K en disco | la introducción y sus textos |
+| Kitsune's Curse (usebox, 2020), `.cdt` y `.dsk` | juego con música de Arkos | carga de las dos formas, el menú responde y se juega; suena la música |
+| Cheman (The Mojon Twins, 2019), `.cdt` | juego con cargador propio | carga (pantalla de carga y rayas en el borde), se juega con música en estéreo |
+| Amstrad Diagnostics 1.3 | pruebas del CPC | CPC 6128, CRTC 0, 128 KB, FDC detectado; RAM baja y alta, bien |
+| Music Compilation 2022 | disco de música | arranca y enseña el menú (el simulador no pulsa Mayúsculas para elegir) |
+| SHAKER 2.7 | pruebas del CRTC | arranca el menú de pruebas (sin fotos de referencia para comparar) |
+
+Lo que salió de estas pruebas y está arreglado: las filas de la ventana de
+overscan por debajo de la VSYNC quedaban sin pintar; cada tecla se mantiene
+al menos 80 ms (hay menús que miran el teclado cada pocas imágenes); el
+CRTC 0 toma la dirección de la fila siguiente cuando el contador llega a R1
+(si R1 cambia a media línea, o no se alcanza, como en el CPC).
+
+Falta probar: cargadores comerciales (Speedlock, Alkatraz...), que no hay
+en descarga legal, y la máquina de verdad (ZXV-Pi en la Pi 3B).
 
 ## Herramientas
 

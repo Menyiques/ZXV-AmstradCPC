@@ -132,6 +132,15 @@ static const uint8_t crtc_mask[18] = { 0xFF, 0xFF, 0xFF, 0xFF, 0x7F, 0x1F, 0x7F,
                                        0x7F, 0x1F, 0x3F, 0xFF, 0x3F, 0xFF, 0x3F, 0xFF };
 static int vc, ra, adj, adj_n, vs_cnt, vdisp;
 static uint32_t ma_row;              /* la dirección (MA) al principio de la fila */
+/* El CRTC 0 toma la dirección de la fila siguiente cuando el contador de
+   caracteres llega a R1 (en la última línea de la fila): si R1 cambia a
+   media línea, vale el que había al pasar; si no llega (R1 > R0), la fila
+   siguiente repite la dirección. lat: lo tomado en la línea (-1, nada);
+   lat_hc: dónde se tomará. */
+static int lat = -1, lat_hc;
+uint32_t tr_n;
+static int line_t;                   /* el T en que empezó la línea */
+static int row_step(void) { return lat >= 0 ? lat : lat_hc; }
 
 static void crtc_frame(void) { vc = 0; ra = 0; adj = 0; ma_row = (uint32_t)(crtc[12] << 8 | crtc[13]) & 0x3FFF; }
 
@@ -144,11 +153,12 @@ static int crtc_line(void)
     } else if (ra >= crtc[9]) {
         ra = 0;
         if (vc >= crtc[4]) {
-            if (crtc[5]) { adj = 1; adj_n = 0; vc = (vc + 1) & 127; ma_row += crtc[1]; }
+            if (crtc[5]) { adj = 1; adj_n = 0; vc = (vc + 1) & 127; if (row_step() >= 0) ma_row += (uint32_t)row_step(); }
             else crtc_frame();
-        } else { vc = (vc + 1) & 127; ma_row += crtc[1]; }
+        } else { vc = (vc + 1) & 127; if (row_step() >= 0) ma_row += (uint32_t)row_step(); }
     } else ra = (ra + 1) & 31;
     vdisp = !adj && vc < crtc[6];
+    lat = -1; lat_hc = crtc[1] <= crtc[0] ? crtc[1] : -1;
     if (!adj && ra == 0 && vc == crtc[7] && !vs_cnt) {
         vs_cnt = crtc[3] >> 4 ? crtc[3] >> 4 : 16;
         vs_wait = 2;                             /* el Gate Array, 2 HSYNC después */
@@ -297,6 +307,14 @@ static void kb_update(void)
         if (v & ZXV_JOY_FIRE3) m |= 0x40;
         row[j ? 6 : 9] &= (uint8_t)~m;
     }
+    /* Cada tecla, al menos 4 imágenes (80 ms) pulsada: hay programas que
+       miran el teclado una vez cada pocas imágenes */
+    static uint8_t held[10][8];
+    for (int r = 0; r < 10; r++)
+        for (int b = 0; b < 8; b++) {
+            if (!(row[r] >> b & 1)) held[r][b] = 4;
+            else if (held[r][b]) { held[r][b]--; row[r] &= (uint8_t)~(1u << b); }
+        }
     for (int r = 0; r < 10; r++) kb_rows[r] = row[r];
     for (int r = 10; r < 16; r++) kb_rows[r] = 0xFF;
 }
@@ -1093,6 +1111,15 @@ static void fdc_result(uint8_t st0, uint8_t st1, uint8_t st2)
     fdc.res[0] = st0; fdc.res[1] = st1; fdc.res[2] = st2;
     fdc.res[3] = fdc.C; fdc.res[4] = fdc.H; fdc.res[5] = fdc.R; fdc.res[6] = fdc.N;
     fdc.reslen = 7; fdc.nres = 0; fdc.phase = 3;
+#ifdef TRACE
+    {   /* las órdenes del FDC, en blk_off[1024...] (vuelta a empezar) */
+        static uint32_t n;
+        uint32_t *q = blk_off + 1024 + (n % 500) * 2; n++;
+        q[0] = 0x80000000u | (uint32_t)fdc.cmd[0] << 16 | (uint32_t)fdc.hu << 8 | (uint32_t)fdc.pcn;
+        q[1] = (uint32_t)st0 << 24 | (uint32_t)st1 << 16 | (uint32_t)st2 << 8 | fdc.R;
+        blk_off[1023] = n;
+    }
+#endif
 }
 
 static void fdc_short(int n, uint8_t a, uint8_t b)
@@ -1423,7 +1450,6 @@ static uint8_t line_mode;            /* el modo, tomado en la HSYNC */
 
 /* Las ventanas: la normal y la de overscan */
 static int ov, ov_need, ov_hold, fr_ov, lt_ov = -1;
-static int line_t;                   /* el T en que empezó la línea */
 #define WIN_TOP(o)   ((o) ? 32 : 72)
 #define WIN_ROWS(o)  ((o) ? 272 : 200)
 #define WIN_CHARS(o) ((o) ? 48 : 40)
@@ -1851,7 +1877,20 @@ static void io_write(void *c, uint16_t p, uint8_t v)
     if (!(p & 0x4000)) {                                     /* CRTC */
         int f = (p >> 8) & 3;
         if (f == 0) crtc_sel = v & 31;
-        else if (f == 1 && crtc_sel < 16) crtc[crtc_sel] = v & crtc_mask[crtc_sel];
+        else if (f == 1 && crtc_sel < 16) {
+            if (crtc_sel == 1 && lat < 0) {      /* R1 a media línea */
+                int hc = (z.cyc - line_t) >> 2;
+                if (lat_hc >= 0 && lat_hc <= hc) lat = lat_hc;
+                else lat_hc = v >= hc && v <= crtc[0] ? v : -1;
+            }
+            crtc[crtc_sel] = v & crtc_mask[crtc_sel];
+#ifdef TRACE
+            {   /* -DTRACE: las escrituras del CRTC de la imagen, en blk_off (sin cinta) */
+                extern uint32_t tr_n;
+                if (tr_n < 1020) blk_off[tr_n++] = (uint32_t)mline << 20 | (uint32_t)((z.cyc - line_t) >> 2) << 12 | (uint32_t)crtc_sel << 8 | v;
+            }
+#endif
+        }
     }
     if (!(p & 0x2000)) { rom_sel = v; map_update(); }      /* la ROM de arriba */
     if (!(p & 0x0800)) {                                     /* PPI */
@@ -1904,7 +1943,20 @@ static void line_start(void)
     int vs = crtc_line();
     if (vs && line_t >= MIN_FRAME) frame_done = 1;
     if (line_t >= MAX_FRAME) frame_done = 1;
-    if (frame_done) mline = 0;
+    if (frame_done) {
+        /* La VSYNC llegó antes del final de la ventana: lo que queda, borde */
+        if (!no_draw) {
+            int r = mline - WIN_TOP(ov);
+            if (r < 0) r = 0;
+            if (r < WIN_ROWS(ov)) line_palette(4, ga_col, 1);
+            for (; r < WIN_ROWS(ov); r++) {
+                fill_row(back + r * 64, lp_bslot);
+                row_tab[r] = (uint8_t)lp_tab;
+            }
+        }
+        for (int y = mline; y < 400; y++) line_hw[y] = ga_col[16];
+        mline = 0;
+    }
     if (mline < 400) line_hw[mline] = ga_col[16];
     if (vdisp && crtc[1]) {                      /* ¿algo fuera de la ventana normal? */
         int h = (int)crtc[2] - 46, w = crtc[1] < crtc[0] + 1 ? crtc[1] : crtc[0] + 1;
@@ -2032,6 +2084,9 @@ static void run_frame(void)
         if (z.cyc >= next_line) { line_t = next_line; line_start(); }
     }
     cyc_frame = line_t;
+#ifdef TRACE
+    { extern uint32_t tr_n; static uint32_t keep; if (!keep) { for (uint32_t i = tr_n; i < 1020; i++) blk_off[i] = 0; } tr_n = 0; keep = 0; }
+#endif
     fr_ov = ov;                                  /* la ventana de esta imagen, y la de la siguiente */
     if (ov_need) { ov_hold = 50; ov = 1; }
     else if (ov_hold && !--ov_hold) ov = 0;
@@ -2535,6 +2590,12 @@ int main(void)
             while (zxv_key_get() >= 0) {}
         }
         if (key_hit(0x3E)) machine_reset();      /* F5 */
+#ifdef TRACE
+        if (key_hit(0x43)) {                     /* F10 con -DTRACE: crtc.bin */
+            int f = zxv_file_open("crtc.bin", ZXV_O_WRITE | ZXV_O_CREATE | ZXV_O_TRUNC);
+            if (f >= 0) { zxv_file_write(f, blk_off, 8160); zxv_file_close(f); }
+        }
+#endif
         if (key_hit(0x42)) {                     /* F9: snapshot */
             static char nm[12], m[40];
             save_msg = save_sna(nm);
@@ -2579,14 +2640,16 @@ int main(void)
             uint32_t d = zxv_time_us() - m0;
             sum += d; if (d > mx) mx = d;
             if (++nf == 250) {
-                static char b[2048]; static int i;
-                if (i > 2000) i = 0;
-                uint32_t v[2] = { sum / nf, mx };
-                for (int k = 0; k < 2; k++) {
+                static char b[64]; int i = 0;
+                static uint32_t wa, wm;          /* lo peor hasta ahora */
+                if (sum / nf > wa) wa = sum / nf;
+                if (mx > wm) wm = mx;
+                uint32_t v[4] = { sum / nf, mx, wa, wm };
+                for (int k = 0; k < 4; k++) {
                     char t[12]; int j = 0; uint32_t x = v[k];
                     do { t[j++] = (char)('0' + x % 10); x /= 10; } while (x);
                     while (j) b[i++] = t[--j];
-                    b[i++] = k ? '\n' : ' ';
+                    b[i++] = k == 3 ? '\n' : ' ';
                 }
                 int f = zxv_file_open("medida.txt", ZXV_O_WRITE | ZXV_O_CREATE | ZXV_O_TRUNC);
                 if (f >= 0) { zxv_file_write(f, b, i); zxv_file_close(f); }
