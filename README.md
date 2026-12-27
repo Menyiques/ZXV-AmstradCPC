@@ -160,8 +160,13 @@ al menos 80 ms (hay menús que miran el teclado cada pocas imágenes); el
 CRTC 0 toma la dirección de la fila siguiente cuando el contador llega a R1
 (si R1 cambia a media línea, o no se alcanza, como en el CPC).
 
+En la máquina de verdad (ZXV-Pi en una Raspberry Pi 3B): probada la 1.1.
+El 464 va bien y el 6128 va algo justo; F2 cambia de modelo desde una
+carpeta de juegos, la carga rápida de los cargadores propios y F6 van
+bien, y F1 calla el sonido.
+
 Falta probar: cargadores comerciales (Speedlock, Alkatraz...), que no hay
-en descarga legal, y la máquina de verdad (ZXV-Pi en la Pi 3B).
+en descarga legal.
 
 ## Herramientas
 
