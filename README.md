@@ -81,8 +81,12 @@ mando 1 es el joystick 0 del CPC y el mando 2, el joystick 1; los botones 1 y
   del principio de la línea y los cambios de color que hubo en ella. Hay
   dos ventanas: la normal (40 caracteres x 200 líneas) y la de overscan
   (48 x 272, con el borde de alrededor), que se elige sola cuando el CRTC
-  enseña algo fuera de la normal y se deja tras un segundo sin. La tabla
-  por línea de ZX-V estira las filas a 384; de ancho, cada línea va a 512
+  enseña algo fuera de la normal tres imágenes seguidas (no al arrancar)
+  y se deja tras un segundo sin. La normal va al doble exacto de alto,
+  cada línea del CPC en dos de ZX-V como en ZXV-Spectrum: caben 192 de sus
+  200 filas; si la pantalla usa las 200, se esconden 8 de un solo color
+  arriba o abajo (y si no las hay, 4 y 4). La de overscan se estira a las
+  384 líneas. De ancho, cada línea va a 512
   puntos (modo 0, 1 y 2 con un color intermedio donde dos puntos caen en
   uno). Los colores de cada línea se reparten entre las cuatro paletas de
   ZX-V.

@@ -38,9 +38,11 @@
  *   del CPC se dibuja al acabar, con la paleta y el modo del principio y los
  *   cambios de color a media línea (trozos con sus colores). Dos ventanas:
  *   la normal (40 caracteres x 200 líneas) y la de overscan (48 x 272), que
- *   se elige sola cuando el CRTC enseña algo fuera de la normal. La tabla
- *   por línea de ZX-V estira las filas a 384; las 4 paletas de ZX-V se
- *   reparten entre las líneas.
+ *   se elige sola cuando el CRTC enseña algo fuera de la normal (tres
+ *   imágenes seguidas, y no al arrancar). La tabla por línea de ZX-V pone la
+ *   normal al doble exacto (192 de sus filas, escondiendo las de un solo
+ *   color si sobran) y estira la de overscan a 384; las 4 paletas de ZX-V
+ *   se reparten entre las líneas.
  * - Teclas: F1 el selector de ficheros, F5 reiniciar, F10 volver al BASIC de
  *   ZX-V; en el selector, F2 cambia de modelo.
  */
@@ -224,8 +226,8 @@ static void psg_write(int r, uint8_t v)
 
 static void ay_mute(void) { zxv_ay_write(8, 0); zxv_ay_write(9, 0); zxv_ay_write(10, 0); }
 
-/* Callar: ya, y otra vez detr�s de lo que queda en la cola con hora (hasta
-   snd_t0, el final de la �ltima imagen, y 1 ms m�s), que si no vuelve a dar volumen */
+/* Callar: ya, y otra vez detrás de lo que queda en la cola con hora (hasta
+   snd_t0, el final de la última imagen, y 1 ms más), que si no vuelve a dar volumen */
 static void snd_silence(void)
 {
     ay_mute();
@@ -1456,7 +1458,8 @@ static int mline;                    /* la línea del monitor (desde la VSYNC) *
 static uint8_t line_mode;            /* el modo, tomado en la HSYNC */
 
 /* Las ventanas: la normal y la de overscan */
-static int ov, ov_need, ov_hold, fr_ov, lt_ov = -1;
+static int ov, ov_need, ov_hold, ov_run, ov_quiet, fr_ov, lt_ov = -1;
+static int dbl_off = 4, lt_off, d_lo = 1000, d_hi = -1;   /* ventana normal: la primera fila a la vista */
 #define WIN_TOP(o)   ((o) ? 32 : 72)
 #define WIN_ROWS(o)  ((o) ? 272 : 200)
 #define WIN_CHARS(o) ((o) ? 48 : 40)
@@ -1718,11 +1721,57 @@ static void render_row(void)
     }
 }
 
+/* La fila de la ventana que sale en la línea y (48-431) de ZX-V. La normal,
+   al doble exacto (cada línea del CPC, dos de ZX-V, como el Spectrum): de
+   sus 200 filas caben 192, desde dbl_off: lo que se dibuja de verdad,
+   centrado (si es de 200, sin 4 arriba y 4 abajo). La de overscan (272
+   filas), estirada. */
+static int win_row(int y, int o)
+{
+    return o ? (y - 48) * WIN_ROWS(o) / 384 : ((y - 48) >> 1) + dbl_off;
+}
+
+/* ¿La fila r de la ventana (ya dibujada en back) es de un solo color? */
+static int row_plain(int r)
+{
+    const uint32_t *p = (const uint32_t *)(back + r * 64);
+    uint32_t w = p[0];
+    if ((w & 15) * 0x11111111u != w) return 0;
+    for (int i = 1; i < 64; i++) if (p[i] != w) return 0;
+    return 1;
+}
+
+/* Las 192 filas a la vista de lo dibujado (d_lo-d_hi): si cabe, centrado;
+   si no, se esconden las filas de un solo color que se pueda (se queda la
+   de antes si es igual de buena; si no, la del centro) */
+static void dbl_choose(void)
+{
+    int h = d_hi - d_lo + 1;
+    if (h <= 192) { int o = d_lo - (192 - h) / 2; dbl_off = o < 0 ? 0 : o > 8 ? 8 : o; return; }
+    int lo = d_lo, hi = d_hi - 191, best = -1, bc = 1000;
+    uint8_t pl[200];
+    for (int r = d_lo; r < d_lo + 8 && r <= d_hi; r++) pl[r] = (uint8_t)row_plain(r);
+    for (int r = d_hi - 7; r <= d_hi; r++) if (r >= d_lo + 8) pl[r] = (uint8_t)row_plain(r);
+    int mid = (lo + hi) / 2;
+    for (int k = 0; k <= hi - lo + 2; k++) {
+        int j = k - 1, o = k == 0 ? dbl_off : mid + ((j & 1) ? (j + 1) / 2 : -(j / 2));
+        if (k > 0 && o == dbl_off) continue;
+        if (o < lo || o > hi) continue;
+        int c = 0;
+        for (int r = d_lo; r < o; r++) c += !pl[r];
+        for (int r = o + 192; r <= d_hi; r++) c += !pl[r];
+        if (c < bc) { bc = c; best = o; }
+    }
+    if (best >= 0) dbl_off = best;
+}
+
 /* La línea del monitor que sale en la línea y (0-479) del cuadro de ZX-V */
 static int win_mline(int y, int o)
 {
-    int v = WIN_TOP(o) * 384 + (y - 48) * WIN_ROWS(o);
-    v = v < 0 ? 0 : v / 384;
+    int v;
+    if (y < 48) v = WIN_TOP(o) * 384 + (y - 48) * WIN_ROWS(o), v = v < 0 ? 0 : v / 384;
+    else if (y >= 432) v = WIN_TOP(o) + WIN_ROWS(o) + (y - 432) * WIN_ROWS(o) / 384;
+    else v = WIN_TOP(o) + win_row(y, o);
     return v < 400 ? v : 399;
 }
 
@@ -1730,10 +1779,10 @@ static void linetab_rows(int o)
 {
     for (int y = 0; y < 480; y++) {
         volatile uint8_t *e = (volatile uint8_t *)(uintptr_t)(ZXV_LINE_TABLE + 8u * (uint32_t)y);
-        int src = y >= 48 && y < 432 ? (y - 48) * WIN_ROWS(o) / 384 : 0;
+        int src = y >= 48 && y < 432 ? win_row(y, o) : 0;
         e[4] = (uint8_t)src; e[5] = (uint8_t)(src >> 8);
     }
-    lt_ov = o;
+    lt_ov = o; lt_off = dbl_off;
 }
 
 static void linetab_init(void)
@@ -1769,14 +1818,14 @@ static int border_slot(uint16_t c)
 /* La imagen hecha, a la vista: paletas, tabla por línea y la otra página */
 static void frame_show(void)
 {
-    int last = -1, slot = 0, n = WIN_ROWS(fr_ov);
-    if (lt_ov != fr_ov) linetab_rows(fr_ov);
+    int last = -1, slot = 0;
+    if (lt_ov != fr_ov || (!fr_ov && lt_off != dbl_off)) linetab_rows(fr_ov);
     for (int y = 0; y < 480; y++) {
         volatile uint8_t *e = (volatile uint8_t *)(uintptr_t)(ZXV_LINE_TABLE + 8u * (uint32_t)y);
         int hw = line_hw[win_mline(y, fr_ov)];
         if (hw != last) { slot = border_slot(hw565[hw]); last = hw; }
         e[0] = (uint8_t)slot;
-        e[1] = y >= 48 && y < 432 ? row_tab[(y - 48) * n / 384] : 0;
+        e[1] = y >= 48 && y < 432 ? row_tab[win_row(y, fr_ov)] : 0;
     }
     palettes_write();
     REG8(ZXV_V_REMAP) = 0;
@@ -1971,6 +2020,10 @@ static void line_start(void)
     }
     int row = mline - WIN_TOP(ov);
     ln.row = row >= 0 && row < WIN_ROWS(ov) && !no_draw ? row : -1;
+    if (ln.row >= 0 && vdisp && crtc[1] && (crtc[8] & 0x30) != 0x30) {
+        if (row < d_lo) d_lo = row;
+        if (row > d_hi) d_hi = row;
+    }
     if (ln.row >= 0) {
         for (int i = 0; i < 17; i++) ln.col[i] = ga_col[i];
         ln.mode = line_mode; ln.nev = 0;
@@ -2095,7 +2148,14 @@ static void run_frame(void)
     { extern uint32_t tr_n; static uint32_t keep; if (!keep) { for (uint32_t i = tr_n; i < 1020; i++) blk_off[i] = 0; } tr_n = 0; keep = 0; }
 #endif
     fr_ov = ov;                                  /* la ventana de esta imagen, y la de la siguiente */
-    if (ov_need) { ov_hold = 50; ov = 1; }
+    if (!ov && d_hi >= d_lo) dbl_choose();
+    d_lo = 1000; d_hi = -1;
+    /* A la de overscan, si hace falta tres imágenes seguidas (y no en el
+       arranque, con el CRTC aún sin programar): un salto suelto de la VSYNC
+       no la abre */
+    if (ov_quiet) { ov_quiet--; ov_need = 0; }
+    ov_run = ov_need ? ov_run + 1 : 0;
+    if (ov_need && (ov || ov_run >= 3)) { ov_hold = 50; ov = 1; }
     else if (ov_hold && !--ov_hold) ov = 0;
     ov_need = 0;
     z.cyc -= cyc_frame; next_line -= cyc_frame; hs_t -= cyc_frame; line_t = 0;
@@ -2110,6 +2170,7 @@ static void machine_reset(void)
     Z80Bus bus = { mem_read, mem_write, io_read, io_write, 0, 0, 0, 0, 0, 0 };
     for (int b = 0; b < (is6128 ? 8 : 4); b++) memset(bank(b), 0, 16384);
     ga_rmr = 0; ga_mode = 0; ram_cfg = 0; rom_sel = 0; ga_pen = 0;
+    ov = ov_hold = ov_run = 0; ov_quiet = 50;
     memset(ga_col, 20, sizeof ga_col);
     map_update();
     memset(crtc, 0, sizeof crtc); crtc_sel = 0;
@@ -2387,9 +2448,10 @@ static void screen_plain(void)
     palettes_write();
     for (int y = 0; y < 480; y++) {
         volatile uint8_t *e = (volatile uint8_t *)(uintptr_t)(ZXV_LINE_TABLE + 8u * (uint32_t)y);
-        e[0] = C_BLUE; e[1] = 0;
+        int src = y >= 48 && y < 432 ? (y - 48) * 200 / 384 : 0;   /* sus 200 filas, estiradas */
+        e[0] = C_BLUE; e[1] = 0; e[4] = (uint8_t)src; e[5] = (uint8_t)(src >> 8);
     }
-    linetab_rows(0);
+    lt_ov = -1;
     REG8(ZXV_V_FLAGS) = (uint8_t)(REG8(ZXV_V_FLAGS) | ZXV_VFLAG_LINETAB);
 }
 
