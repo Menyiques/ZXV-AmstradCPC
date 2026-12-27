@@ -224,7 +224,14 @@ static void psg_write(int r, uint8_t v)
 
 static void ay_mute(void) { zxv_ay_write(8, 0); zxv_ay_write(9, 0); zxv_ay_write(10, 0); }
 
-static void snd_silence(void) { ay_mute(); snd_on = 0; }
+/* Callar: ya, y otra vez detrás de lo que queda en la cola con hora (hasta
+   snd_t0, el final de la última imagen), que si no vuelve a dar volumen */
+static void snd_silence(void)
+{
+    ay_mute();
+    if (snd_on) for (int r = 8; r <= 10; r++) zxv_ay_event(snd_t0, r, 0);
+    snd_on = 0;
+}
 
 static void snd_frame_start(void)
 {
