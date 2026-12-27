@@ -225,11 +225,11 @@ static void psg_write(int r, uint8_t v)
 static void ay_mute(void) { zxv_ay_write(8, 0); zxv_ay_write(9, 0); zxv_ay_write(10, 0); }
 
 /* Callar: ya, y otra vez detrás de lo que queda en la cola con hora (hasta
-   snd_t0, el final de la última imagen), que si no vuelve a dar volumen */
+   snd_t0, el final de la última imagen, y 1 ms más), que si no vuelve a dar volumen */
 static void snd_silence(void)
 {
     ay_mute();
-    if (snd_on) for (int r = 8; r <= 10; r++) zxv_ay_event(snd_t0, r, 0);
+    if (snd_on) for (int r = 8; r <= 10; r++) zxv_ay_event(snd_t0 + 1000u, r, 0);
     snd_on = 0;
 }
 
@@ -2529,7 +2529,7 @@ static int browser(int can_return)
         }
         else if (k == 0xF000 + 0x3D) { tape_eject(); dsk_eject(); }             /* F4 */
         else if (k == 0xF000 + 0x3E) { machine_reset(); return 1; }             /* F5 */
-        else if (k == 0xF000 + 0x43) zxv_exit_to_basic(0);                      /* F10 */
+        else if (k == 0xF000 + 0x43) { snd_silence(); zxv_exit_to_basic(0); }                      /* F10 */
         else if (k == 8) { if (zxv_dir_change("..") == 0) { scan_dir(); sel = top = 0; } }
         else if ((k == 13 || k == 0xF000 + 0x3C) && nfiles) {                    /* Intro, F3 */
             if (isdir[sel]) {
@@ -2608,7 +2608,7 @@ int main(void)
             save_msg = save_sna(nm);
             if (!save_msg) { m[0] = 0; str_cat(m, " Guardado: "); str_cat(m, nm); save_msg = m; }
         }
-        if (key_hit(0x43)) zxv_exit_to_basic(0); /* F10 */
+        if (key_hit(0x43)) { snd_silence(); zxv_exit_to_basic(0); } /* F10 */
         while (zxv_key_get() >= 0) {}
 
         if (tape_play) {
