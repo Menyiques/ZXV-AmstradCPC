@@ -9,7 +9,8 @@ máquina; `build.sh` lo compila con la memoria en línea y las esperas del
 CPC), el selector de ficheros y el motor de cintas TZX (un `.cdt` es un TZX).
 
 **Las ROM del CPC no van con el programa.** Hay que ponerlas en la misma
-carpeta que `cpc.zxv`:
+carpeta que `cpc.zxv` (se leen siempre de ahí, aunque el selector esté en
+otra carpeta):
 
 | Modelo | Ficheros (cualquiera de las dos formas) |
 |---|---|
@@ -25,7 +26,8 @@ carpeta que `cpc.zxv`:
 3. Sale el selector: flechas para elegir, **Intro** abre y arranca,
    **F3** mete la cinta o el disco sin reiniciar, **F2** cambia entre 464 y
    6128, **F4** saca cinta y disco, **F5** reinicia, Retroceso sube de
-   carpeta, una letra salta, **Esc** vuelve al CPC, **F10** al BASIC de ZX-V.
+   carpeta, una letra salta, **F6** quita o pone la carga rápida de cinta,
+   **Esc** vuelve al CPC, **F10** al BASIC de ZX-V.
 
 Al abrir un `.cdt` se reinicia el modelo elegido y se teclea solo
 `RUN"` (en el 6128, antes `|TAPE`). Al abrir un `.dsk` se pasa al 6128 si
@@ -75,8 +77,13 @@ mando 1 es el joystick 0 del CPC y el mando 2, el joystick 1; los botones 1 y
   puerto B como un cargador. Cuando el firmware llama a CAS READ (en el 464
   y en el 6128) con un bloque normal delante, se carga al instante; los
   cargadores propios leen los pulsos. Mientras la cinta anda, la emulación
-  va tan deprisa como puede, sin sonido, y el bucle de flancos y el de
-  espera del motor de la ROM se saltan de golpe.
+  va tan deprisa como puede, sin sonido y dibujando una imagen de cada
+  ocho, y se saltan de golpe el bucle de flancos de la ROM, el de espera
+  del motor y, en los cargadores propios, el bucle de flancos al estilo del
+  Spectrum (`INC B / RET Z / ... / IN / XOR C / AND 0x80 / JR Z`) y el
+  retardo `DEC A / JR NZ`: Kitsune's Curse carga en 65 s en vez de 165.
+  Con **F6** (en el selector) la carga rápida se quita: la cinta va a su
+  velocidad, con la pantalla y los mensajes de la ROM.
 - Pantalla: cada línea del CPC se pinta al acabar, con la paleta y el modo
   del principio de la línea y los cambios de color que hubo en ella. Hay
   dos ventanas: la normal (40 caracteres x 200 líneas) y la de overscan

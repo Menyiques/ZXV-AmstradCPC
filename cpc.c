@@ -30,8 +30,9 @@
  *   motor del CPC; los bloques que lee CAS READ de la ROM se cargan al
  *   instante, en el 464 y en el 6128. La cinta empieza a andar cuando el
  *   programa lee el puerto B como un cargador (es el PLAY). Mientras anda,
- *   la emulación va todo lo deprisa que puede, sin sonido, y el bucle de
- *   flancos de la ROM se salta de golpe.
+ *   la emulación va todo lo deprisa que puede, sin sonido, y se saltan de
+ *   golpe el bucle de flancos de la ROM y los de los cargadores al estilo
+ *   del Spectrum. F6 en el selector quita la carga rápida.
  * - Snapshots .sna: se leen las versiones 1, 2 y 3 (comprimida o no) y se
  *   guarda la 3 (con el estado del CRTC y del Gate Array).
  * - Pantalla: el modo 1 de ZX-V (512 x 384, 4 bits por punto). Cada línea
@@ -178,6 +179,10 @@ static int crtc_line(void)
 /* delante (la imagen se emula de golpe tras el VBLANK). El AY de ZX-V  */
 /* va a 1,7734 MHz y el del CPC a 1 MHz: los periodos de los tonos, del */
 /* ruido y de la envolvente se multiplican por 1,7734 (29055 / 16384).  */
+
+/* Lo que no tiene prisa (el selector, los ficheros, los snapshots), compilado
+   para ocupar poco: la memoria del programa va justa */
+#define COLD __attribute__((cold))
 
 #define SND_LEAD   22000u
 static uint8_t psg[16], psg_sel;
@@ -850,7 +855,8 @@ static int cas_trap(void)
 /* pasa a extendido y, si hace falta, se reescribe entero.              */
 
 static int dsk_f = -1, dsk_ext, dsk_tracks, dsk_sides, dsk_wp;
-static uint32_t dsk_toff[2 * 84], dsk_tsz[2 * 84];  /* dónde está cada pista y cuánto ocupa */
+static uint32_t dsk_toff[2 * 84];
+static uint16_t dsk_tsz[2 * 84];      /* (de 256 en 256 hasta 65280: cabe) */  /* dónde está cada pista y cuánto ocupa */
 static uint32_t dsk_end;                         /* el final de lo que ocupan las pistas */
 static char dsk_path[128];
 static uint8_t trk[256];                         /* la cabecera de la pista */
@@ -893,7 +899,7 @@ static void dsk_eject(void)
 }
 
 /* Lee la cabecera del .dsk abierto: el tipo y dónde está cada pista */
-static const char *dsk_parse(void)
+COLD static const char *dsk_parse(void)
 {
     uint8_t h[256];
     zxv_file_seek(dsk_f, 0, ZXV_SEEK_SET);
@@ -909,7 +915,7 @@ static const char *dsk_parse(void)
     for (int i = 0; i < dsk_tracks * dsk_sides; i++) {
         uint32_t sz = dsk_ext ? (uint32_t)h[0x34 + i] << 8 : (uint32_t)(h[0x32] | h[0x33] << 8);
         dsk_toff[i] = sz ? off : 0;
-        dsk_tsz[i] = sz;
+        dsk_tsz[i] = (uint16_t)sz;
         off += sz;
     }
     dsk_end = off;
@@ -937,7 +943,7 @@ static const char *dsk_insert(const char *name)
 }
 
 /* La cabecera de un .dsk extendido con estas pistas (tamaños sz[t * sides + s]) */
-static void ext_header(uint8_t *h, int ntr, int nsd, const uint32_t *sz)
+static void ext_header(uint8_t *h, int ntr, int nsd, const uint16_t *sz)
 {
     static const char sig[] = "EXTENDED CPC DSK File\r\nDisk-Info\r\nZXV-AmstradCPC";
     memset(h, 0, 256);
@@ -948,7 +954,7 @@ static void ext_header(uint8_t *h, int ntr, int nsd, const uint32_t *sz)
 
 /* Un .dsk normal pasa a extendido sin moverse nada: la cabecera y el largo
    de cada sector en las de las pistas */
-static int dsk_to_ext(void)
+COLD static int dsk_to_ext(void)
 {
     uint8_t h[256];
     for (int i = 0; i < dsk_tracks * dsk_sides; i++) {
@@ -971,7 +977,7 @@ static int dsk_to_ext(void)
 /* Que la pista (c, h) tenga sitio para sz bytes: donde está, al final del
    fichero o reescribiéndolo entero. Devuelve dónde va, o 0 */
 static uint8_t cp_buf[512];
-static uint32_t dsk_room(int c, int h, uint32_t sz)
+COLD static uint32_t dsk_room(int c, int h, uint32_t sz)
 {
     fbuf_flush(); fbuf_drop();
     if (!dsk_ext && !dsk_to_ext()) return 0;
@@ -984,9 +990,9 @@ static uint32_t dsk_room(int c, int h, uint32_t sz)
         for (int i = k + 1; i < dsk_tracks * dsk_sides; i++) if (dsk_tsz[i]) last = 0;
         if (last) {
             uint32_t off = c < dsk_tracks && dsk_toff[k] ? dsk_toff[k] : dsk_end;
-            uint32_t nsz[2 * 84];
+            uint16_t nsz[2 * 84];
             for (int i = 0; i < ntr * nsd; i++) nsz[i] = i < dsk_tracks * dsk_sides ? dsk_tsz[i] : 0;
-            nsz[k] = sz;
+            nsz[k] = (uint16_t)sz;
             uint8_t hd[256];
             ext_header(hd, ntr, nsd, nsz);
             zxv_file_seek(dsk_f, 0, ZXV_SEEK_SET);
@@ -997,7 +1003,7 @@ static uint32_t dsk_room(int c, int h, uint32_t sz)
         }
     }
     /* Reescribirlo entero en otro fichero, con la pista nueva vacía */
-    uint32_t nsz[2 * 84];
+    uint16_t nsz[2 * 84];
     for (int t = 0; t < ntr; t++)
         for (int sd = 0; sd < nsd; sd++)
             nsz[t * nsd + sd] = t < dsk_tracks && sd < dsk_sides ? dsk_tsz[t * dsk_sides + sd] : 0;
@@ -1044,7 +1050,7 @@ static uint32_t dsk_room(int c, int h, uint32_t sz)
 
 /* FORMAT: la pista (c, h) con nsec sectores de tamaño n, ids[4 * i] = C H R N
    de cada uno, llenos de fill */
-static int dsk_format(int c, int h, int n, int nsec, int gap, int fill, const uint8_t *ids)
+COLD static int dsk_format(int c, int h, int n, int nsec, int gap, int fill, const uint8_t *ids)
 {
     if (nsec > 29) nsec = 29;
     uint32_t len = 128u << (n > 6 ? 6 : n);
@@ -1427,7 +1433,7 @@ static void group_fill(int m, int b, int nb, int nout, uint32_t w[5][5])
     }
 }
 
-static void tables_init(void)
+COLD static void tables_init(void)
 {
     static const uint8_t l5[3] = { 0, 16, 31 }, l6[3] = { 0, 32, 63 };
     for (int i = 0; i < 32; i++)
@@ -1837,7 +1843,7 @@ static void frame_show(void)
     lp_mode = -1;
 }
 
-static void screen_init(void)
+COLD static void screen_init(void)
 {
     zxv_set_mode(1);
     zxv_set_page(0);
@@ -2038,6 +2044,7 @@ static void line_start(void)
 }
 
 static int trap_on;                  /* hay cinta y se sabe dónde está CAS READ */
+static int fast_load = 1;            /* carga rápida (F6 en el selector) */
 
 /* El bucle de espera DEC BC / LD A,B / OR C / JR NZ (el de la ROM al
    encender el motor, y muchos más): 28 T cada vuelta. Se dan de golpe las
@@ -2092,6 +2099,77 @@ static int edge_loop(int lim)
     return 1;
 }
 
+/* El bucle de flancos al estilo del Spectrum (LD-EDGE), el que copian
+   muchos cargadores propios del CPC (Kitsune's Curse, por ejemplo):
+   INC B / RET Z / ... / LD A,0xF5 / IN A,(n) / XOR C / AND 0x80 / JR Z,bucle.
+   Se da una vuelta con el Z80 para medir lo que dura y, mientras la cinta
+   no cambia de nivel, se dan de golpe las que caben: solo cambian B, R y
+   el tiempo (A, F y MEMPTR quedan igual en cada vuelta). Puede pasar del
+   final de la línea (lim): con las interrupciones cerradas y un bucle que
+   solo mira la cinta, run_frame pone luego al día las líneas que faltan. */
+static uint16_t lde_pc = 0xFFFF;
+static int lde_j;
+static int lde_match(uint16_t pc, int j)
+{
+    return rd((uint16_t)(pc + j)) == 0xA9 && rd((uint16_t)(pc + j + 1)) == 0xE6 &&
+           rd((uint16_t)(pc + j + 2)) == 0x80 && rd((uint16_t)(pc + j + 3)) == 0x28 &&
+           (uint16_t)(pc + j + 5 + (int8_t)rd((uint16_t)(pc + j + 4))) == pc &&
+           rd((uint16_t)(pc + j - 4)) == 0x3E && rd((uint16_t)(pc + j - 3)) == 0xF5 &&
+           rd((uint16_t)(pc + j - 2)) == 0xDB;
+}
+
+static int lde_loop(void)
+{
+    uint16_t pc = z.PC;
+    if (rd((uint16_t)(pc + 1)) != 0xC8 || z.IFF1) return 0;
+    if (pc != lde_pc || !lde_match(pc, lde_j)) {
+        int j;
+        for (j = 6; j < 32 && !lde_match(pc, j); j++) {}
+        if (j == 32) return 0;
+        lde_pc = pc; lde_j = j;
+    }
+    tape_advance(tape_now());
+    if (!tape_play || (((gl << 7) ^ z.C) & 0x80)) return 0;
+    int c0 = z.cyc, n = 0;
+    uint8_t b0 = z.B;
+    do { z80f_step(&z); n++; } while (z.PC != pc && n < 24);
+    if (z.PC != pc || z.B != (uint8_t)(b0 + 1)) return 1;
+    int dt = z.cyc - c0;
+    tape_advance(tape_now());
+    if (!tape_play || (((gl << 7) ^ z.C) & 0x80)) return 1;
+    int32_t room = (int32_t)(seg_end - tape_now()) - dt;
+    if (room < dt) return 1;
+    uint32_t k = (uint32_t)room / (uint32_t)dt, kb = 0xFEu - z.B;
+    if (k > kb) k = kb;
+    z.B = (uint8_t)(z.B + k);
+#ifdef MEASURE
+    { extern uint32_t thit, tskip; thit++; tskip += k; }
+#endif
+    z.cyc += dt * (int)k;
+    z.R = (uint8_t)((z.R & 0x80) | ((z.R + (uint32_t)n * k) & 0x7F));
+    return 1;
+}
+
+/* El retardo DEC A / JR NZ,-3 (los cargadores lo llaman en cada flanco):
+   una vuelta con el Z80 para medirla y las demás de golpe, menos la última
+   (también puede pasar del final de la línea, con las interrupciones
+   cerradas) */
+static int deca_loop(void)
+{
+    uint16_t pc = z.PC;
+    if (rd((uint16_t)(pc + 1)) != 0x20 || rd((uint16_t)(pc + 2)) != 0xFD || z.A < 4 || z.IFF1) return 0;
+    int c0 = z.cyc;
+    uint8_t a0 = z.A;
+    z80f_step(&z); z80f_step(&z);
+    if (z.PC != pc || z.A != (uint8_t)(a0 - 1)) return 1;
+    int dt = z.cyc - c0;
+    uint32_t k = (uint32_t)z.A - 2u;
+    z.A = (uint8_t)(z.A - k);
+    z.cyc += dt * (int)k;
+    z.R = (uint8_t)((z.R & 0x80) | ((z.R + 2u * k) & 0x7F));
+    return 1;
+}
+
 static void run_cpu(int lim)
 {
     while (z.cyc < lim) {
@@ -2111,6 +2189,11 @@ static void run_cpu(int lim)
 #ifndef NO_EDGE
         if (tape_play && rd(z.PC) == 0x79 && edge_loop(lim)) continue;
 #endif
+        if (tape_play && fast_load) {
+            uint8_t op = rd(z.PC);
+            if (op == 0x04 && lde_loop()) continue;
+            if (op == 0x3D && deca_loop()) continue;
+        }
         z80f_step(&z);
     }
 }
@@ -2123,7 +2206,7 @@ static void find_cas_read(void)
 #ifdef NO_TRAP                               /* para probar: la cinta, siempre por pulsos */
     return;
 #endif
-    if (tape_f < 0) return;
+    if (tape_f < 0 || !fast_load) return;
     if (!cas_read_addr) {
         if (rd(0xBCA1) != 0xCF) return;
         cas_read_addr = (uint16_t)((rd(0xBCA2) | rd(0xBCA3) << 8) & 0x3FFF);
@@ -2165,7 +2248,7 @@ static void run_frame(void)
     frames++;
 }
 
-static void machine_reset(void)
+COLD static void machine_reset(void)
 {
     Z80Bus bus = { mem_read, mem_write, io_read, io_write, 0, 0, 0, 0, 0, 0 };
     for (int b = 0; b < (is6128 ? 8 : 4); b++) memset(bank(b), 0, 16384);
@@ -2225,6 +2308,20 @@ static int load_part(const char *name, uint32_t off, uint8_t *dst)
     return ok;
 }
 
+/* Las ROM se leen siempre de la carpeta del programa (la de al arrancar),
+   aunque el selector esté en otra */
+static char rom_dir[80];
+static const char *rp(const char *name)
+{
+    static char b[112];
+    int n = 0;
+    for (const char *s = rom_dir; *s && n < 80; s++) b[n++] = *s;
+    if (n && b[n - 1] != '/') b[n++] = '/';
+    for (const char *s = name; *s && n < 111; s++) b[n++] = *s;
+    b[n] = 0;
+    return b;
+}
+
 /* Las ROM de un modelo: las dos de 16 KB, o la de 32 KB con las dos */
 static const char *const rom_names[2][3] = {
     { "os464.rom", "basic1-0.rom", "cpc464.rom" },
@@ -2233,20 +2330,20 @@ static const char *const rom_names[2][3] = {
 
 static int rom_kind(int m)
 {
-    if (file_size(rom_names[m][0]) >= 16384 && file_size(rom_names[m][1]) >= 16384) return 1;
-    if (file_size(rom_names[m][2]) >= 32768) return 2;
+    if (file_size(rp(rom_names[m][0])) >= 16384 && file_size(rp(rom_names[m][1])) >= 16384) return 1;
+    if (file_size(rp(rom_names[m][2])) >= 32768) return 2;
     return 0;
 }
 
-static const char *dos_name(void) { return file_size("amsdos.rom") >= 16384 ? "amsdos.rom" : "cpcados.rom"; }
+static const char *dos_name(void) { return file_size(rp("amsdos.rom")) >= 16384 ? "amsdos.rom" : "cpcados.rom"; }
 
 static int load_roms(int m)
 {
     int k = rom_kind(m), ok;
-    if (k == 1) ok = load_part(rom_names[m][0], 0, rom_os) && load_part(rom_names[m][1], 0, rom_basic);
-    else if (k == 2) ok = load_part(rom_names[m][2], 0, rom_os) && load_part(rom_names[m][2], 16384, rom_basic);
+    if (k == 1) ok = load_part(rp(rom_names[m][0]), 0, rom_os) && load_part(rp(rom_names[m][1]), 0, rom_basic);
+    else if (k == 2) ok = load_part(rp(rom_names[m][2]), 0, rom_os) && load_part(rp(rom_names[m][2]), 16384, rom_basic);
     else ok = 0;
-    have_dos = m && file_size(dos_name()) >= 16384 && load_part(dos_name(), 0, rom_dos);
+    have_dos = m && file_size(rp(dos_name())) >= 16384 && load_part(rp(dos_name()), 0, rom_dos);
     return ok;
 }
 
@@ -2264,7 +2361,7 @@ static int set_model(int m)
 /* Snapshots .sna                                                       */
 
 static int rf = -1, rpos, rlen;
-static uint8_t rbuf[1024];
+static uint8_t rbuf[256];
 
 static int rbyte(void)
 {
@@ -2281,7 +2378,7 @@ static int rbytes(uint8_t *d, int n)
     return n;
 }
 
-static const char *load_sna(const char *name)
+COLD static const char *load_sna(const char *name)
 {
     uint8_t h[256];
     rf = zxv_file_open(name, ZXV_O_READ);
@@ -2359,7 +2456,7 @@ out:
 }
 
 /* F9: un snapshot de lo que hay (versión 3, sin comprimir): cpc00.sna, cpc01.sna... */
-static const char *save_sna(char *name)
+COLD static const char *save_sna(char *name)
 {
     uint8_t h[256];
     int n;
@@ -2463,7 +2560,7 @@ static char auto_buf[40];
 static void str_cat(char *d, const char *s) { while (*d) d++; while ((*d++ = *s++)) {} }
 
 /* keep: meter la cinta o el disco sin reiniciar */
-static const char *open_file(const char *name, int keep)
+COLD static const char *open_file(const char *name, int keep)
 {
     if (has_ext(name, ".cdt") || has_ext(name, ".tzx")) {
         const char *e = tape_insert(name);
@@ -2501,11 +2598,11 @@ static const char *open_file(const char *name, int keep)
 /* Selector de ficheros                                                 */
 
 #define names ((char (*)[64])(uintptr_t)VRAM(vis_page ^ 1))   /* en la página que no se ve */
-static uint8_t isdir[MAXF];
+#define isdir ((uint8_t *)(uintptr_t)(VRAM(vis_page ^ 1) + MAXF * 64))      /* detrás de los nombres */
 static const char *save_msg;      /* lo que pasó con el último F9 */
 static int nfiles;
 
-static void scan_dir(void)
+COLD static void scan_dir(void)
 {
     zxv_dirent e;
     char cwd[64];
@@ -2530,7 +2627,7 @@ static void scan_dir(void)
 #define LIST_TOP 3
 #define LIST_ROWS 17
 
-static int browser(int can_return)
+COLD static int browser(int can_return)
 {
     static int sel, top;
     const char *msg = save_msg;
@@ -2574,7 +2671,8 @@ static int browser(int can_return)
         text_line(21, " Intro: abrir y arrancar   F3: meter sin reiniciar   Esc: volver", C_BLACK, C_GREY);
         text_line(22, have464 && have6128 ? " F2: 464/6128   F4: sacar cinta y disco   F5: reiniciar"
                                           : " F4: sacar cinta y disco   F5: reiniciar", C_BLACK, C_GREY);
-        text_line(23, " F10: volver al BASIC de ZX-V", C_BLACK, C_GREY);
+        text_line(23, fast_load ? " F6: carga rapida de cinta (si)   F10: volver al BASIC de ZX-V"
+                                : " F6: carga rapida de cinta (no)   F10: volver al BASIC de ZX-V", C_BLACK, C_GREY);
         text_line(24, "", C_BLACK, C_BLUE);
         msg = 0;
 
@@ -2590,6 +2688,7 @@ static int browser(int can_return)
             else if (!is6128) dsk_eject();
         }
         else if (k == 0xF000 + 0x3D) { tape_eject(); dsk_eject(); }             /* F4 */
+        else if (k == 0xF000 + 0x3F) fast_load = !fast_load;                     /* F6 */
         else if (k == 0xF000 + 0x3E) { machine_reset(); return 1; }             /* F5 */
         else if (k == 0xF000 + 0x43) { snd_silence(); zxv_exit_to_basic(0); }                      /* F10 */
         else if (k == 8) { if (zxv_dir_change("..") == 0) { scan_dir(); sel = top = 0; } }
@@ -2622,8 +2721,13 @@ static int key_hit(int hid)
 }
 static void hits_sync(void) { for (int i = 0; i < 32; i++) hits_prev[i] = REG8(ZXV_I_KEY_HITS + (uint32_t)i); }
 
+#ifdef MEASURE
+uint32_t tcount, tcost, thit, tskip;
+#endif
+
 int main(void)
 {
+    if (zxv_dir_current(rom_dir, sizeof rom_dir) < 0) rom_dir[0] = 0;
     have464 = rom_kind(0) != 0;
     have6128 = rom_kind(1) != 0;
     if (!have464 && !have6128) {
@@ -2673,11 +2777,14 @@ int main(void)
         if (key_hit(0x43)) { snd_silence(); zxv_exit_to_basic(0); } /* F10 */
         while (zxv_key_get() >= 0) {}
 
-        if (tape_play) {
-            /* La cinta anda: imágenes seguidas, sin sonido, hasta casi el
-               siguiente VBLANK */
+        if (tape_play && fast_load) {
+            /* La cinta anda: imágenes seguidas, sin sonido ni dibujar, hasta
+               el siguiente VBLANK; una de cada ocho veces, la última se
+               dibuja (dibujar cuesta lo que dos o tres sin dibujar) */
+            static int tf;
             uint32_t t0 = zxv_time_us();
-            if (!turbo) { snd_silence(); turbo = 1; }
+            if (!turbo) { snd_silence(); turbo = 1; tf = 0; }
+            int draw = (++tf & 7) == 0;
             uint32_t t = t0, cost = 0;
             no_draw = 1;
             do {
@@ -2685,11 +2792,34 @@ int main(void)
                 run_frame();
                 uint32_t n = zxv_time_us();
                 cost = n - t; t = n;
-            } while (tape_play && t - t0 + 2 * cost < 15000);
-            no_draw = 0;                         /* la última, dibujada */
-            autotype_step();
-            run_frame();
-            frame_show();
+#ifdef MEASURE
+                { extern uint32_t tcount, tcost; tcount++; tcost += cost; }
+#endif
+            } while (tape_play && t - t0 + (draw ? 3 : 1) * cost < 19000);
+            no_draw = 0;
+            if (draw && tape_play) {             /* la última, dibujada */
+                autotype_step();
+                run_frame();
+                frame_show();
+            }
+#ifdef MEASURE
+            {   /* -DMEASURE: imágenes del CPC por cada 250 de ZX-V con la cinta */
+                extern uint32_t tcount, tcost; static uint32_t nz;
+                if (++nz == 250) {
+                    static char b[64]; int i = 0; extern uint32_t thit, tskip;
+                    uint32_t v[4] = { tcount, tcost / (tcount ? tcount : 1), thit / (tcount ? tcount : 1), tskip / (thit ? thit : 1) };
+                    for (int q = 0; q < 4; q++) {
+                        uint32_t x = v[q]; char tt[12]; int j = 0;
+                        do { tt[j++] = (char)('0' + x % 10); x /= 10; } while (x);
+                        while (j) b[i++] = tt[--j];
+                        b[i++] = q < 3 ? ' ' : '\n';
+                    }
+                    int f = zxv_file_open("turbo.txt", ZXV_O_WRITE | ZXV_O_CREATE | ZXV_O_TRUNC);
+                    if (f >= 0) { zxv_file_write(f, b, (uint32_t)i); zxv_file_close(f); }
+                    nz = 0; tcount = 0; tcost = 0; thit = tskip = 0;
+                }
+            }
+#endif
             acc = 0;
             continue;
         }
